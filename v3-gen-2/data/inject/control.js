@@ -1,6 +1,10 @@
 /* global Highlight, buildIndex, search, range, literal */
 
 {
+  /* the shared stash of the isolated world: it survives script
+     re-injection, so the active-match identity and the stashed last
+     search (gyhJud.last / gyhJud.total, written at commit) let a fresh
+     controller instance take over the state of the previous one */
   self.gyhJud = self.gyhJud || {
     offset: 0,
     match: ''
@@ -619,6 +623,10 @@
           }
           scope.get(doc).highlights.clear();
         }
+        // the highlights are gone; a later injection must not restore
+        // this search either
+        delete self.gyhJud.last;
+        self.gyhJud.total = 0;
       }
       for (const doc of docs) {
         scope.get(doc).selection.clear();
@@ -946,6 +954,9 @@
         n += (docRanges.get(doc) || []).length;
       }
       total = n;
+      // keep the cross-injection stash in sync; the popup reads it for
+      // its initial display before the first stat message arrives
+      self.gyhJud.total = n;
     };
 
     /* bring the document list back in sync with the current frame
@@ -1208,6 +1219,10 @@
           // previous valid query through it
           last = null;
           total = 0;
+          // the registries are wiped; the stash must not resurrect the
+          // previous query in a later session either
+          delete self.gyhJud.last;
+          self.gyhJud.total = 0;
           port.postMessage({
             method: 'clean',
             clean: 'No valid keywords. ' + joinWarns(warns)
@@ -1260,6 +1275,20 @@
 
         // activate
         activate(scroll, request.prefs);
+        // stash the search for a re-injected controller: a reopened
+        // popup or the keyboard shortcut rebuilds it from here when
+        // the history is disabled and holds no copy of its own. an
+        // empty query clears the stash, there is nothing to restore
+        if (request.query) {
+          self.gyhJud.last = {
+            query: request.query,
+            separator: request.separator,
+            prefs: request.prefs
+          };
+        }
+        else {
+          delete self.gyhJud.last;
+        }
         postStat({
           warn: joinWarns(warns),
           warnCount: warns.length
@@ -1363,7 +1392,29 @@
         postStat();
       }
     });
+    /* a re-injection starts a fresh controller: every in-memory list
+       is gone and only the gyhJud stash of the previous instance
+       survived. rebuild the stashed search for this new port so a
+       reopened popup over persistent highlights can navigate again
+       even when the history is disabled (the popup then has no query
+       of its own). the commit re-anchors the remembered active match
+       through activate() and reports the live counters through the
+       regular stat message. the last check gives a search request
+       that raced this connection precedence over the stash */
+    if (last === null && self.gyhJud.last) {
+      runSearch(self.gyhJud.last, true);
+    }
     port.onDisconnect.addListener(disconnect);
   };
   chrome.runtime.onConnect.addListener(connect);
 }
+
+/* the completion value of this file is the state the popup restores
+   from: the query of the stashed search plus the counters of the last
+   commit, so a reopened popup can fill its form before the first
+   stat message of the rebuilt search arrives */
+({
+  query: self.gyhJud.last?.query || '',
+  total: self.gyhJud.total || 0,
+  offset: self.gyhJud.offset || 0
+});

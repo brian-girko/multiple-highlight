@@ -29,8 +29,21 @@ chrome.commands.onCommand.addListener(async command => {
       Object.assign(utils.prefs, prefs);
       const ckey = utils.ckey(prefs['history-mode'], tab.url);
 
-      const v = prefs['history-cache'][ckey];
-      if (v && prefs['history-enabled']) {
+      let v = prefs['history-enabled'] && prefs['history-cache'][ckey] || null;
+      // the history holds no copy (disabled, expired or empty): fall
+      // back to the search the last session stashed in the tab, so
+      // the shortcut also restores persistent highlights without
+      // any history
+      if (!v) {
+        const r = await chrome.scripting.executeScript({
+          target: {
+            tabId: tab.id
+          },
+          func: () => self.gyhJud?.last || null
+        });
+        v = r[0]?.result || null;
+      }
+      if (v) {
         await utils.inject(tab.id);
         await chrome.scripting.executeScript({
           target: {
@@ -46,11 +59,14 @@ chrome.commands.onCommand.addListener(async command => {
         port.postMessage({
           method: 'search',
           query: v.query,
-          separator: prefs.separator,
+          // the stash carries the separator and the prefs of the
+          // stashed search; the history copy is re-split with the
+          // current separator like before
+          separator: v.separator || prefs.separator,
           // only the values the content script reads; the full set
           // (history cache, colors, custom CSS, ...) stays here where
           // utils.css() needs it for the stylesheet
-          prefs: {
+          prefs: v.prefs || {
             'min-length': prefs['min-length'],
             'auto-refresh': prefs['auto-refresh'],
             'scroll-into-view': prefs['scroll-into-view']
