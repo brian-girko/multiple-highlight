@@ -996,7 +996,22 @@
         persistent = true;
       }
       else if (request.method === 'search' || request.method === 'reset') {
-        runSearch(request, true);
+        // a keyboard-triggered search must outlive its port: the flag
+        // is set up front so a disconnect while the search is in
+        // flight cannot wipe the registries
+        if (request.origin === 'background') {
+          persistent = true;
+        }
+        runSearch(request, true).finally(() => {
+          // release the port once the search has committed so the
+          // service worker can idle out; the highlights survive and
+          // only the active-match selection is dropped, like the
+          // popup's persistent close does
+          if (request.origin === 'background' && alive) {
+            disconnect();
+            port.disconnect();
+          }
+        });
       }
       else if (request.method === 'navigate') {
         // honor dirty caches: a document whose content changed since
