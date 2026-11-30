@@ -1,228 +1,196 @@
 {
-  /* walker */
-  class VisibleTextNodeWalker {
-    #walker;
-
-    #parsed; // parsed content (element.innerText)
-    #raw; // raw content (element.textContent)
-
-    #rawIndex = 0; // track position in the raw content
-    #parsedIndex = 0; // track position in the parsed content
-
-    // is nodeValue equal to the content at the index position
-    #compare(nodeValue, content, index) {
-      // no content node
-      if (nodeValue.trim() === '') {
-        return [null, index];
+  /* index */
+  const compare = (nodeValue, content, index) => {
+    // no content node
+    if (nodeValue.trim() === '') {
+      return [null, index];
+    }
+    // exactly matched node
+    if (/\s/.test(nodeValue[0]) === false) {
+      if (nodeValue.toLowerCase() === content.slice(index + 1, index + nodeValue.length + 1).toLowerCase()) {
+        return [index + 1, index + nodeValue.length + 1];
       }
-      // exactly matched node
-      if (/\s/.test(nodeValue[0]) === false) {
-        if (nodeValue.toLowerCase() === content.slice(index + 1, index + nodeValue.length + 1).toLowerCase()) {
-          return [index + 1, index + nodeValue.length + 1];
+    }
+    // per-character checking
+    const signature = nodeValue.replace(/\s/g, '');
+    let i = 0;
+    let s = null; // first none-space index in of nodeValue in content
+
+    for (; index < content.length && i < signature.length; index++) {
+      //  if index is the start of a full character
+      const code = content.charCodeAt(index);
+      if (code >= 0xDC00 && code <= 0xDFFF) {
+        continue;
+      }
+
+      const char = String.fromCodePoint(content.codePointAt(index));
+
+      if (/\s/.test(char)) {
+        continue;
+      }
+      s = s ?? index;
+      if (char.toLowerCase() !== signature[i].toLowerCase()) {
+        const code = char.codePointAt(0);
+        // Math italic small letters: U+1D44E to U+1D467 maps to a-z
+        if (code >= 0x1D44E && code <= 0x1D467) {
+          if (String.fromCharCode(0x61 + (code - 0x1D44E)) !== signature[i]) {
+            throw Error('MISMATCHED_1');
+          }
+        }
+        // Math italic capital letters: U+1D434 to U+1D44D maps to A-Z
+        else if (code >= 0x1D434 && code <= 0x1D44D) {
+          if (String.fromCharCode(0x41 + (code - 0x1D434)) !== signature[i]) {
+            throw Error('MISMATCHED_2');
+          }
+        }
+        else {
+          throw Error('MISMATCHED_3');
         }
       }
-      // per-character checking
-      const signature = nodeValue.replace(/\s/g, '');
-      let i = 0;
-      let s = null; // first none-space index in of nodeValue in content
+      i += 1;
+    }
 
-      for (; index < content.length && i < signature.length; index++) {
-        //  if index is the start of a full character
-        const code = content.charCodeAt(index);
-        if (code >= 0xDC00 && code <= 0xDFFF) {
-          continue;
-        }
+    return [s, index];
+  };
+  /* Build the query-independent node <-> parsed-offset mapping. It only
+     depends on the content snapshot, so it is built once per DOM mutation
+     and reused by every search until the snapshot is invalidated. */
+  const buildIndex = (element, content) => {
+    const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
+    const entries = [];
 
-        const char = String.fromCodePoint(content.codePointAt(index));
+    let rawIndex = 0; // track position in the raw content
+    let parsedIndex = 0; // track position in the parsed content
 
-        if (/\s/.test(char)) {
-          continue;
-        }
-        s = s ?? index;
-        if (char.toLowerCase() !== signature[i].toLowerCase()) {
-          const code = char.codePointAt(0);
-          // Math italic small letters: U+1D44E to U+1D467 maps to a-z
-          if (code >= 0x1D44E && code <= 0x1D467) {
-            if (String.fromCharCode(0x61 + (code - 0x1D44E)) !== signature[i]) {
-              throw Error('MISMATCHED_1');
+    let node;
+    while ((node = walker.nextNode())) {
+      const value = node.nodeValue;
+      const rawOffset = content.raw.indexOf(value, rawIndex);
+
+      if (rawOffset === rawIndex) {
+        rawIndex += value.length;
+
+        try {
+          const [offset, end] = compare(value, content.parsed, parsedIndex);
+
+          if (end !== parsedIndex) {
+            parsedIndex = end;
+            if (node.parentNode?.namespaceURI === 'http://www.w3.org/2000/svg') {
+              throw Error('SVG_PARENT');
+            }
+            // a node that cannot be located in the parsed content is
+            // useless for bracketing matches later on
+            if (offset !== null) {
+              entries.push({node, value, offset});
             }
           }
-          // Math italic capital letters: U+1D434 to U+1D44D maps to A-Z
-          else if (code >= 0x1D434 && code <= 0x1D44D) {
-            if (String.fromCharCode(0x41 + (code - 0x1D434)) !== signature[i]) {
-              throw Error('MISMATCHED_2');
-            }
-          }
-          else {
-            throw Error('MISMATCHED_3');
-          }
         }
-        i += 1;
-      }
-
-      return [s, index];
-    }
-    constructor(element, content) {
-      this.#walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
-      this.#raw = content.raw;
-      this.#parsed = content.parsed;
-    }
-    nextNode() {
-      let node;
-      while ((node = this.#walker.nextNode())) {
-        const value = node.nodeValue;
-        const rawIndex = this.#raw.indexOf(value, this.#rawIndex);
-
-        if (rawIndex === this.#rawIndex) {
-          this.#rawIndex += value.length;
-
-          try {
-            const [offset, end] = this.#compare(value, this.#parsed, this.#parsedIndex);
-
-            if (end !== this.#parsedIndex) {
-              this.#parsedIndex = end;
-              if (node.parentNode?.namespaceURI === 'http://www.w3.org/2000/svg') {
-                throw Error('SVG_PARENT');
-              }
-              return {node, value, offset};
-            }
-          }
-          // Skip invisible or mismatched nodes
-          catch (e) {
-            // console.log('[hidden]', value);
-          }
+        // Skip invisible or mismatched nodes
+        catch (e) {
+          // console.log('[hidden]', value);
         }
       }
-      return null;
     }
-  }
+    return entries;
+  };
   /* range */
   const range = (content, {entries, start, end}) => {
+    // map a parsed boundary onto its node; returns [node, offset] or null
+    const sync = ({node, value, offset}, position) => {
+      if (offset === position) {
+        return [node, 0];
+      }
+      const text = content.slice(offset, position);
+
+      // do we have a clean node
+      if (value.slice(0, position - offset) === text) {
+        return [node, position - offset];
+      }
+      const spaces = value.indexOf(value.trimLeft());
+      let i = 0;
+      let m = spaces;
+      for (; m < value.length; m += 1) {
+        if (value[m] === text[i]) {
+          i += 1;
+        }
+        if (i === text.length) {
+          return [node, m + 1];
+        }
+      }
+      // the unconsumed tail is whitespace that belongs to the gap after
+      // this node; clamp the boundary to the end of the node's text
+      if (i > 0 && text.slice(i).trim() === '') {
+        return [node, m];
+      }
+      return null; // cannot map the parsed offset onto this node
+    };
+
+    const from = sync(entries[0], start);
+    const to = sync(entries[1], end);
+    // unmappable boundaries and pure-gap matches (collapsed) are skipped
+    if (!from || !to || (from[0] === to[0] && from[1] === to[1])) {
+      return null;
+    }
     const range = new Range();
-    // sync start
-    {
-      const {node, value, offset} = entries[0];
-      if (offset === start) {
-        range.setStart(node, 0);
-      }
-      else {
-        const text = content.slice(offset, start);
-
-        // do we have a clean node
-        if (value.slice(0, start - offset) === text) {
-          range.setStart(node, start - offset);
-        }
-        else {
-          const spaces = value.indexOf(value.trimLeft());
-          let i = 0;
-          for (let m = spaces; m < value.length; m += 1) {
-            if (value[m] === text[i]) {
-              i += 1;
-            }
-            if (i === text.length) {
-              range.setStart(node, m + 1);
-              break;
-            }
-          }
-        }
-      }
-    }
-    // sync end
-    {
-      const {node, value, offset} = entries[1];
-      if (offset === end) {
-        range.setEnd(node, 0);
-      }
-      else {
-        const text = content.slice(offset, end);
-
-        // do we have a clean node
-        if (value.slice(0, end - offset) === text) {
-          range.setEnd(node, end - offset);
-        }
-        else {
-          const spaces = value.indexOf(value.trimLeft());
-          let i = 0;
-          for (let m = spaces; m < value.length; m += 1) {
-            if (value[m] === text[i]) {
-              i += 1;
-            }
-            if (i === text.length) {
-              range.setEnd(node, m + 1);
-              break;
-            }
-          }
-        }
-      }
-    }
+    range.setStart(from[0], from[1]);
+    range.setEnd(to[0], to[1]);
     return range;
   };
   /* search */
-  const search = function* (regex, {element, content, validate = () => true}) {
-    const walker = new VisibleTextNodeWalker(element, content);
-
-    let previous; // walk object
-    let current; // walk object
-    let match; // regexp match result
-
-    let entries = [];
-    for (;;) {
-      if (!match) {
-        match = regex.exec(content.parsed);
-        // is the match valid
-        if (match) {
-          if (validate(match) !== true) {
-            match = null;
-            continue;
-          }
+  const search = function* (regex, {content, index, validate = () => true}) {
+    // last entry whose offset is below (or equal to) the given position;
+    // entry offsets are strictly increasing
+    const bsearch = (position, strict) => {
+      let lo = 0;
+      let hi = index.length - 1;
+      let found = -1;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const pass = strict ? index[mid].offset < position : index[mid].offset <= position;
+        if (pass) {
+          found = mid;
+          lo = mid + 1;
         }
         else {
-          break; // end of matches
+          hi = mid - 1;
         }
       }
-      // find the starting node
-      const start = match.index;
-      if (previous) {
-        // offset of the first none-space character
-        const offset = previous.offset;
+      return found;
+    };
 
-        if (entries.length === 0) {
-          if (offset <= start) {
-            if (current?.offset > start || !current) {
-              entries[0] = previous;
-            }
-          }
+    for (;;) {
+      const match = regex.exec(content.parsed);
+      // is the match valid
+      if (match) {
+        if (validate(match) !== true) {
+          continue;
         }
-        // find the end node (do not use else if)
-        if (entries.length) {
-          const end = start + match[0].length;
-          if (offset < end) {
-            if (current?.offset >= end || !current) {
-              entries[1] = previous;
+        const start = match.index;
+        const end = start + match[0].length;
 
-              yield {
-                start, // start of the match in parsed content
-                end, // end of the match in parsed content
-                match,
-                entries // [start, end] entries
-              };
-              entries = [];
-              match = null;
-              continue;
-            }
-          }
+        // node containing (or preceding) the start of the match
+        const i = bsearch(start, false);
+        // node containing the end of the match; since offsets are strictly
+        // increasing and index[i].offset <= start < end, j >= i always holds
+        const j = bsearch(end, true);
+        // both searches only fail when the match lies in skipped content
+        if (i === -1 || j === -1) {
+          continue;
         }
+        yield {
+          start, // start of the match in parsed content
+          end, // end of the match in parsed content
+          match,
+          entries: [index[i], index[j]] // [start, end] entries
+        };
       }
-
-      [previous, current] = [current, walker.nextNode()];
-
-      // we need to find all matches before the end of tree
-      if (!previous && !current) {
-        throw Error('EOF');
+      else {
+        break; // end of matches
       }
     }
   };
 
+  self.buildIndex = buildIndex;
   self.range = range;
   self.search = search;
 }

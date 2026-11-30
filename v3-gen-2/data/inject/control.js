@@ -1,4 +1,4 @@
-/* global Highlight, search, range */
+/* global Highlight, buildIndex, search, range */
 
 {
   self.gyhJud = self.gyhJud || {
@@ -50,7 +50,7 @@
   /* per-document content cache; invalidation is handled by a one-shot
      MutationObserver that dies on its first callback and is regenerated
      whenever the cached content is rebuilt */
-  const caches = new WeakMap(); // doc -> {parsed, raw, dirty, observer}
+  const caches = new WeakMap(); // doc -> {parsed, raw, index, dirty, observer}
 
   const observe = (doc, cache) => {
     const observer = new MutationObserver(() => {
@@ -69,7 +69,7 @@
   const getContent = doc => {
     let cache = caches.get(doc);
     if (!cache) {
-      cache = {parsed: '', raw: '', dirty: true, observer: null};
+      cache = {parsed: '', raw: '', index: [], dirty: true, observer: null};
       caches.set(doc, cache);
     }
     if (cache.dirty) {
@@ -77,6 +77,9 @@
       cache.observer = null;
       cache.parsed = doc.body.innerText;
       cache.raw = doc.body.textContent;
+      // the node <-> parsed-offset mapping does not depend on the query;
+      // build it with the content so searches only do the matching phase
+      cache.index = buildIndex(doc.body, cache);
       cache.dirty = false;
       cache.observer = observe(doc, cache); // regenerate fresh observer when we cache
     }
@@ -246,8 +249,8 @@
           const content = getContent(doc);
 
           const f = search(regep, {
-            element: doc.body,
             content,
+            index: content.index,
             validate(m) {
               return m[0].length >= request.prefs['min-length'];
             }
@@ -259,6 +262,10 @@
             }
 
             const r = range(content.parsed, match.value);
+            // skip matches that cannot be mapped onto visible nodes
+            if (!r) {
+              continue;
+            }
             const highlight = scope.get(doc).highlights.get(match.value.match.type);
             highlight.add(r);
             ranges.set(ranges.size, r);
