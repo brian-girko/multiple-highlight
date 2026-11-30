@@ -5,6 +5,11 @@
     offset: 0,
     match: ''
   };
+  // a re-injection orphans the previous instance together with its
+  // matcher worker; terminate the orphan so idle workers do not pile
+  // up in the tab
+  self.gyhJud.rxWorker?.terminate();
+  self.gyhJud.rxWorker = null;
 
   const scrollRangeIntoViewIfNeeded = (range, prefs) => {
     const rect = range.getBoundingClientRect();
@@ -112,7 +117,7 @@
     let cache = caches.get(doc);
     if (!cache) {
       cache = {parsed: '', raw: '', index: [], lower: undefined, result: null,
-        sig: null, dirty: true, suspect: false, observer: null};
+        sig: null, rx: null, dirty: true, suspect: false, observer: null};
       caches.set(doc, cache);
     }
     if (cache.dirty === false && cache.suspect && verifySuspect(doc, cache)) {
@@ -135,6 +140,8 @@
       // computed for
       cache.result = null;
       cache.sig = null;
+      // the worker match lists describe the previous content as well
+      cache.rx = null;
       // the node <-> parsed-offset mapping does not depend on the query;
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
@@ -212,6 +219,272 @@
      fallback (e.g. Firefox) posts a macrotask instead */
   const yieldNow = () => self.scheduler?.yield?.() ||
     new Promise(resolve => setTimeout(resolve, 0));
+
+  /* ------------------------------------------------------------------
+     worker-isolated regexp matching.
+     a user-supplied regexp is matched off the main thread: one
+     catastrophic backtracking call cannot be interrupted or time-boxed
+     from JS, so the only sound containment is a dedicated worker that
+     the host is free to terminate. the worker reports one message per
+     finished pattern; a watchdog re-arms on every message and
+     terminates the worker when a single exec call hangs, retiring the
+     unfinished patterns with a warning. the killed patterns are
+     remembered, so the next search fails them instantly instead of
+     burning the watchdog again */
+  const RX_IDLE = 5000; // ms of worker silence before the watchdog fires
+  const RX_URL = 'data/inject/matchworker.js';
+
+  let rxWorker = null; // the live worker, spawned lazily
+  let rxVia = 0; // 0: extension-url worker, 1: blob worker, 2: unavailable
+  let rxActive = null; // settle function of the in-flight request
+  let rxSeq = 0; // request token; guards against stale worker messages
+  let rxQueue = Promise.resolve(); // one request at a time
+  const rxDead = new Set(); // pattern sources abandoned as too slow
+
+  const rxSetWorker = worker => {
+    rxWorker = worker;
+    // the stash lets a re-injection terminate this instance's orphan
+    self.gyhJud.rxWorker = worker;
+  };
+
+  /* the worker is created from the extension url; a page CSP (or an
+     old engine) can refuse it, then a blob worker built from the
+     fetched source is the second attempt, and when that fails too the
+     r-keywords are retired with a warning instead of risking the main
+     thread. a null return means regex matching is not available here */
+  const rxSpawn = async () => {
+    const url = chrome.runtime.getURL(RX_URL);
+    if (rxVia === 0) {
+      try {
+        rxSetWorker(new Worker(url));
+        return rxWorker;
+      }
+      catch (e) {
+        rxVia = 1; // fall through to the blob attempt
+      }
+    }
+    if (rxVia === 1) {
+      try {
+        const code = await (await fetch(url)).text();
+        const blob = new Blob([code], {type: 'text/javascript'});
+        rxSetWorker(new Worker(URL.createObjectURL(blob)));
+        return rxWorker;
+      }
+      catch (e) {
+        rxVia = 2;
+      }
+    }
+    return null;
+  };
+
+  /* a matcher backed by the worker: exec() walks the precomputed list
+     of the current document, reset() rewinds it for the next scan */
+  const rxMatcher = (m, warn) => {
+    const reg = {
+      command: m.command,
+      type: m.type,
+      rx: true, // matched by the worker, not by exec() on this thread
+      src: m.pk,
+      list: null, // per-document [index, length, ...] pairs
+      cur: 0, // read cursor into list; rewound per scan
+      dead: false,
+      warned: false,
+      warnOnce(reason) {
+        if (reg.warned === false) {
+          reg.warned = true;
+          warn('"' + m.keyword + '" ' + reason);
+        }
+      },
+      kill(reason) {
+        reg.dead = true;
+        reg.warnOnce(reason);
+      },
+      bind(list) {
+        reg.list = list;
+        reg.cur = 0;
+      },
+      reset() {
+        reg.cur = 0;
+      },
+      exec(parsed) {
+        if (reg.dead || reg.list === null || reg.cur >= reg.list.length) {
+          return null;
+        }
+        const at = reg.list[reg.cur];
+        const len = reg.list[reg.cur + 1];
+        reg.cur += 2;
+        const match = [parsed.slice(at, at + len)];
+        match.index = at;
+        return match;
+      }
+    };
+    return reg;
+  };
+
+  /* one request: match every pending pattern against one content
+     snapshot; resolves when the worker reported all patterns, when the
+     watchdog terminated it, or when the request was aborted. finished
+     lists are bound to the matchers and memoized on the content cache,
+     unfinished ones retire their matchers. the memo is only written
+     while the snapshot is still the current one: a concurrent rebuild
+     must not poison the cache of the rebuilt content */
+  const rxRequest = (worker, content, srcs, bySrc) => new Promise(resolve => {
+    const token = ++rxSeq;
+    const parsed = content.parsed;
+    const results = new Map(); // pattern index -> [index, length, ...]
+    let idle = null;
+    let settled = false;
+
+    const finish = reason => { // 'done' | 'timeout' | 'error' | 'abort'
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(idle);
+      if (rxActive === finish) {
+        rxActive = null;
+      }
+      worker.onmessage = null;
+      worker.onerror = null;
+      if (reason === 'timeout' || reason === 'error') {
+        // the worker is wedged in a single exec call or failed to
+        // start; it is never trusted again. degrade to the next
+        // construction strategy so a one-off hang does not disable
+        // the worker path for good
+        worker.terminate();
+        rxSetWorker(null);
+        rxVia = Math.min(rxVia + 1, 2);
+      }
+      const fatal = reason === 'timeout' || reason === 'error';
+      for (let k = 0; k < srcs.length; k += 1) {
+        const list = results.get(k);
+        const group = bySrc.get(srcs[k]);
+        if (list) {
+          for (const reg of group) {
+            reg.bind(list);
+          }
+          if (reason !== 'abort' && content.parsed === parsed) {
+            content.rx.set(srcs[k], list);
+          }
+        }
+        else if (fatal) {
+          // an unfinished pattern cannot be trusted again; remember it
+          // so the next search fails it without another watchdog round
+          rxDead.add(srcs[k]);
+          for (const reg of group) {
+            reg.kill(reason === 'timeout' ? '(too slow)' : '(matching failed)');
+          }
+        }
+        else {
+          // 'abort': the request was interrupted (disconnect, usually
+          // of the owner). the scan may still outlive it through
+          // another connection, so the matchers must not keep the
+          // lists of an earlier document; blank them, the next scan
+          // re-matches
+          for (const reg of group) {
+            reg.bind([]);
+          }
+        }
+      }
+      resolve();
+    };
+    const arm = () => {
+      clearTimeout(idle);
+      idle = setTimeout(() => finish('timeout'), RX_IDLE);
+    };
+
+    rxActive = finish;
+    arm();
+    worker.onmessage = event => {
+      const data = event.data || {};
+      if (data.id !== token) {
+        return; // a stale message of an earlier request
+      }
+      if (data.done) {
+        finish('done');
+        return;
+      }
+      arm(); // one pattern finished; restart the watchdog
+      const group = bySrc.get(srcs[data.k]);
+      if (group === undefined) {
+        return;
+      }
+      const list = data.list || [];
+      results.set(data.k, list);
+      if (data.zero || data.slow) {
+        const reason = data.slow ? '(too slow)' : '(zero-length match)';
+        for (const reg of group) {
+          reg.warnOnce(reason);
+        }
+      }
+    };
+    worker.onerror = () => {
+      finish('error');
+    };
+    try {
+      worker.postMessage({id: token, patterns: srcs, content: parsed});
+    }
+    catch (e) {
+      finish('error');
+    }
+  });
+
+  /* match the pending patterns of one document; memoized results on
+     the content cache are bound directly, the rest goes through the
+     queue to the worker. never rejects: a failed request retires its
+     matchers with a warning and the scan continues without them */
+  const rxScan = (content, regs) => {
+    const request = rxQueue.then(() => rxRequestAll(content, regs),
+      () => rxRequestAll(content, regs));
+    rxQueue = request.then(() => {}, () => {});
+    return request.catch(() => {});
+  };
+
+  const rxRequestAll = async (content, regs) => {
+    // bind the memoized results first; the rest goes to the worker
+    const pending = [];
+    for (const reg of regs) {
+      if (reg.dead) {
+        continue;
+      }
+      if (rxDead.has(reg.src)) {
+        reg.kill('(too slow)');
+        continue;
+      }
+      if (content.rx === null) {
+        content.rx = new Map();
+      }
+      const memo = content.rx.get(reg.src);
+      if (memo) {
+        reg.bind(memo);
+        continue;
+      }
+      pending.push(reg);
+    }
+    if (pending.length === 0) {
+      return;
+    }
+    const worker = rxWorker || await rxSpawn();
+    if (worker === null) {
+      for (const reg of pending) {
+        reg.kill('(matching is unavailable here)');
+      }
+      return;
+    }
+    // several keywords may share one pattern; match each source once
+    const srcs = [];
+    const bySrc = new Map();
+    for (const reg of pending) {
+      let group = bySrc.get(reg.src);
+      if (group === undefined) {
+        group = [];
+        bySrc.set(reg.src, group);
+        srcs.push(reg.src);
+      }
+      group.push(reg);
+    }
+    await rxRequest(worker, content, srcs, bySrc);
+  };
 
   /* the registries below require the CSS Custom Highlight API; report
      its absence through the normal 'clean' channel instead of throwing
@@ -326,6 +599,11 @@
     const disconnect = () => {
       alive = false;
       searchId += 1; // an in-flight search aborts before its commit
+      // resolve an in-flight worker request; its scan re-reads the
+      // token above and abandons itself
+      if (rxActive) {
+        rxActive('abort');
+      }
       for (const id of timers.values()) {
         clearTimeout(id);
       }
@@ -350,7 +628,8 @@
     };
 
     // build the per-keyword matchers; they do not depend on the
-    // document. keywords with the r command are real regexps,
+    // document. keywords with the r command are real regexps matched
+    // by the dedicated worker (see the worker-isolated section),
     // everything else is a literal case-insensitive scan
     const buildMatchers = (keywords, warn = () => {}) => {
       const warns = [];
@@ -363,39 +642,17 @@
         }
         if (m.command.includes('r')) {
           try {
-            // catastrophic backtracking is a separate (unsolved) risk;
-            // containing it would need a worker-isolated scan
-            const regexp = new RegExp(m.pk, 'ig');
-            let dead = false;
-            matchers.push({
-              command: m.command,
-              type: m.type,
-              get dead() {
-                return dead;
-              },
-              exec(parsed) {
-                if (dead) {
-                  return null;
-                }
-                const r = regexp.exec(parsed);
-                // a zero-length match cannot advance lastIndex, so the
-                // scan would re-validate the same position forever;
-                // retire the matcher and report it instead
-                if (r && r[0].length === 0) {
-                  dead = true;
-                  warn('"' + m.keyword + '" (zero-length match)');
-                  return null;
-                }
-                return r;
-              },
-              reset() {
-                regexp.lastIndex = 0;
-              }
-            });
+            // compile only to catch syntax errors here; the matching
+            // itself runs in the worker (which compiles its own copy),
+            // so catastrophic backtracking cannot block this thread:
+            // the watchdog retires a hanging pattern with a warning
+            new RegExp(m.pk, 'ig');
           }
           catch (e) {
             warns.push('"' + m.keyword + '" (invalid regexp)');
+            continue;
           }
+          matchers.push(rxMatcher(m, warn));
         }
         else {
           const matcher = literal(m.pk);
@@ -565,6 +822,22 @@
           content.sig = sig;
         }
         return empty;
+      }
+
+      /* the r-keywords are matched by the worker before the scan; the
+         literal matchers keep scanning on this thread. the token check
+         keeps an aborted scan from seeding its merge with lists that a
+         newer search has already replaced, and the snapshot check
+         abandons the scan when the content was rebuilt while the
+         request was in flight (its lists describe the old snapshot) */
+      const rxRegs = matchers.filter(m => m.rx === true && m.dead === false);
+      if (rxRegs.length !== 0) {
+        const snapshot = content.parsed;
+        await rxScan(content, rxRegs);
+        if (id !== searchId || alive === false ||
+            content.parsed !== snapshot) {
+          return null;
+        }
       }
 
       const f = search(merged, {

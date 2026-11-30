@@ -19,6 +19,12 @@
   "action": {
     "default_popup": "data/popup/index.html"
   },
+  "web_accessible_resources": [
+    {
+      "resources": ["data/inject/matchworker.js"],
+      "matches": ["<all_urls>"]
+    }
+  ],
   "offline_enabled": true,
   "icons": {
     "512": "data/icons/512.png",
