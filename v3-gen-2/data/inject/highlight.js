@@ -170,11 +170,19 @@
   };
   /* literal matcher: a case-insensitive scan over a lowercased snapshot
      of the parsed content; no escaping, no regexp engine. Regexp is
-     only used as a fallback when lowercasing shifts offsets (U+0130
-     expands to two code units, and it is the only such code point) */
+     used as a fallback when lowercasing shifts offsets (U+0130
+     expands to two code units, and it is the only such code point) or
+     when the needle carries the ` / ' synonym mapping */
   const literal = needle => {
     const lower = needle.toLowerCase();
     const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    // gen-1 synonym mapping: a needle containing a backtick or an
+    // apostrophe matches either one; alternations cannot be expressed
+    // on the lowercased snapshot, so such needles always take the
+    // regexp path
+    const synonym = /['`]/.test(needle) ?
+      escaped.replace(/['`]/g, "[`']") :
+      null;
     let at = 0; // scan position within the lowercased snapshot
     let re = null; // lazy fallback regexp
 
@@ -187,6 +195,10 @@
       exec(parsed, content) {
         if (lower.length === 0) {
           return null;
+        }
+        if (synonym) {
+          re = re || new RegExp(synonym, 'ig');
+          return re.exec(parsed);
         }
         // memoize the lowercased snapshot on the per-document cache
         if (content.lower === undefined) {

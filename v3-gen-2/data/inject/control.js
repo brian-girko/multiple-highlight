@@ -165,6 +165,21 @@
 
         highlights.set(ch, highlight);
       }
+      // foreground-only registries; keywords that carry a decoration
+      // command (u/b) but no h command render here instead
+      for (const ch of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) {
+        const highlight = new Highlight();
+        doc.defaultView.CSS.highlights.set('fg-' + ch, highlight);
+
+        highlights.set('fg-' + ch, highlight);
+      }
+      // decoration registries shared by all keywords
+      for (const ch of ['u', 'b']) {
+        const highlight = new Highlight();
+        doc.defaultView.CSS.highlights.set('deco-' + ch, highlight);
+
+        highlights.set('deco-' + ch, highlight);
+      }
 
       scope.set(doc, {selection, highlights});
     }
@@ -212,6 +227,7 @@
             if (m.command.includes('r')) {
               const regexp = new RegExp(m.pk, 'ig');
               matchers.push({
+                command: m.command,
                 type: m.type,
                 exec(parsed) {
                   return regexp.exec(parsed);
@@ -223,6 +239,7 @@
             }
             else {
               const matcher = literal(m.pk);
+              matcher.command = m.command;
               matcher.type = m.type;
               matchers.push(matcher);
             }
@@ -245,6 +262,7 @@
               if (matches.has(reg) === false) {
                 const r = reg.exec(parsed, content);
                 if (r) {
+                  r.command = reg.command;
                   r.type = reg.type;
                   matches.set(reg, r);
                 }
@@ -298,8 +316,22 @@
             if (!r) {
               continue;
             }
-            const highlight = scope.get(doc).highlights.get(match.value.match.type);
-            highlight.add(r);
+            // gen-1 semantics: u/b keywords drop the background
+            // highlight unless the h command enables it; decorations
+            // compose with either style
+            const {type, command} = match.value.match;
+            const u = command.includes('u');
+            const b = command.includes('b');
+            const ch = (u || b) && command.includes('h') === false ?
+              'fg-' + type : type;
+            const highlights = scope.get(doc).highlights;
+            highlights.get(ch).add(r);
+            if (u) {
+              highlights.get('deco-u').add(r);
+            }
+            if (b) {
+              highlights.get('deco-b').add(r);
+            }
             ranges.set(ranges.size, r);
           }
         }

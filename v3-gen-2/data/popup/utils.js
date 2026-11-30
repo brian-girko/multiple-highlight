@@ -94,6 +94,26 @@ const utils = {
         color: ${colors._[0]};
         background: ${colors._[1]};
       }`;
+    // foreground-only rules for keywords that carry a decoration
+    // command (u/b) without the h command; the active mark has no
+    // foreground-only variant since it keeps its dedicated rule
+    for (const [key, [color]] of Object.entries(colors)) {
+      if (key !== '_') {
+        code += `
+      ::highlight(fg-${key}) {
+        color: ${color};
+        background: transparent;
+      }`;
+      }
+    }
+    code += `
+      ::highlight(deco-u) {
+        text-decoration: underline;
+      }
+      ::highlight(deco-b) {
+        -webkit-text-stroke-width: 0.5px;
+        -webkit-text-stroke-color: currentcolor;
+      }`;
     code += utils.prefs['custom-css'];
 
     await chrome.scripting.executeScript({
