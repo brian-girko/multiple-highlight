@@ -193,6 +193,12 @@
   const joinWarns = warns => warns.slice(0, 8).join(', ') +
     (warns.length > 8 ? ', +' + (warns.length - 8) + ' more' : '');
 
+  /* cooperative pause between the chunks of a large scan;
+     scheduler.yield resumes with user-visible priority, the timer
+     fallback (e.g. Firefox) posts a macrotask instead */
+  const yieldNow = () => self.scheduler?.yield?.() ||
+    new Promise(resolve => setTimeout(resolve, 0));
+
   const connect = port => {
     let persistent = false;
     let alive = true;
@@ -246,17 +252,16 @@
     const docRanges = new Map(); // doc -> [{r, ch, u, b}, ...]
     const docStart = new Map(); // doc -> first flat index in ranges
     let last = null; // {request, matchers} of the last successful search
+    // generation token of the running search; a newer search or a
+    // disconnect invalidates it so the stale search aborts uncommitted
+    let searchId = 0;
+    // a search is computing its replacement lists; single-document
+    // refreshes and navigation rebuilds defer until it has committed
+    let busy = false;
 
     // per-document debounce timers of the auto-refresh
     const timers = new Map(); // doc -> timeout id
 
-    const clearDoc = doc => {
-      const s = scope.get(doc);
-      for (const highlight of s.highlights.values()) {
-        highlight.clear();
-      }
-      s.selection.clear();
-    };
     const clearSelections = () => {
       for (const doc of docs) {
         scope.get(doc).selection.clear();
@@ -265,6 +270,7 @@
 
     const disconnect = () => {
       alive = false;
+      searchId += 1; // an in-flight search aborts before its commit
       for (const id of timers.values()) {
         clearTimeout(id);
       }
@@ -346,40 +352,6 @@
       return {matchers, warns};
     };
 
-    // convert multiple matchers to a single one; regexps and matches
-    // are reset per document in highlightDoc below
-    let regexps = null;
-    const matches = new Map();
-    const merged = {
-      exec(parsed, content) {
-        // update all matchers
-        for (const [m, reg] of regexps) {
-          if (matches.has(reg) === false) {
-            const r = reg.exec(parsed, content);
-            if (r) {
-              r.command = reg.command;
-              r.type = reg.type;
-              matches.set(reg, r);
-            }
-            else {
-              regexps.delete(m);
-            }
-          }
-        }
-        // find the first occurrence
-        let first; // nearest match
-        for (const [reg, m] of matches) {
-          if (!first || m.index < first.m.index) {
-            first = {m, reg};
-          }
-        }
-        if (first) {
-          matches.delete(first.reg);
-          return first.m;
-        }
-      }
-    };
-
     const postStat = extra => {
       if (alive === false) {
         return;
@@ -395,11 +367,19 @@
       catch (e) {}
     };
 
-    /* highlight one document; returns its matches in flat order */
-    const highlightDoc = (doc, request, matchers) => {
+    /* compute the matches of one document; pure: no registry is
+       touched here, the result is committed later by commitDoc.
+       returns the list in flat order, or null when a newer search (or
+       a disconnect) invalidated the token and this scan is abandoned.
+       a cooperative scan yields to the event loop in chunks so a huge
+       document cannot block input; the single-document scans of the
+       auto-refresh and the navigation rebuild stay synchronous to
+       keep their commits ordered with the rest of the pipeline */
+    const highlightDoc = async (doc, request, matchers, id, cooperative) => {
       // matchers are shared across documents; reset their scan
-      // positions and re-register the exhausted ones
-      regexps = new Map();
+      // positions and re-register the exhausted ones. the merged state
+      // below is per call so concurrent scans cannot share positions
+      const regexps = new Map();
       for (const reg of matchers) {
         if (reg.dead) {
           continue; // retired by a zero-length match in an earlier scan
@@ -407,10 +387,43 @@
         reg.reset();
         regexps.set(reg, reg);
       }
-      matches.clear();
+      const matches = new Map();
+      const merged = {
+        exec(parsed, content) {
+          // update all matchers
+          for (const [m, reg] of regexps) {
+            if (matches.has(reg) === false) {
+              const r = reg.exec(parsed, content);
+              if (r) {
+                r.command = reg.command;
+                r.type = reg.type;
+                matches.set(reg, r);
+              }
+              else {
+                regexps.delete(m);
+              }
+            }
+          }
+          // find the first occurrence
+          let first; // nearest match
+          for (const [reg, m] of matches) {
+            if (!first || m.index < first.m.index) {
+              first = {m, reg};
+            }
+          }
+          if (first) {
+            matches.delete(first.reg);
+            return first.m;
+          }
+        }
+      };
 
       const auto = request.prefs['auto-refresh'] === true;
       const content = getContent(doc, auto ? onMutate : null);
+      // without usable entries no match can be bracketed to a node
+      if (content.index.length === 0) {
+        return [];
+      }
 
       const f = search(merged, {
         content,
@@ -420,6 +433,7 @@
         }
       });
       const list = [];
+      let mark = performance.now();
       for (;;) {
         const match = f.next();
         if (match.done) {
@@ -428,20 +442,35 @@
 
         const r = range(content.parsed, match.value);
         // skip matches that cannot be mapped onto visible nodes
-        if (!r) {
-          continue;
+        if (r) {
+          // gen-1 semantics: u/b keywords drop the background
+          // highlight unless the h command enables it; decorations
+          // compose with either style
+          const {type, command} = match.value.match;
+          const u = command.includes('u');
+          const b = command.includes('b');
+          const ch = (u || b) && command.includes('h') === false ?
+            'fg-' + type : type;
+          list.push({r, ch, u, b});
         }
-        // gen-1 semantics: u/b keywords drop the background
-        // highlight unless the h command enables it; decorations
-        // compose with either style
-        const {type, command} = match.value.match;
-        const u = command.includes('u');
-        const b = command.includes('b');
-        const ch = (u || b) && command.includes('h') === false ?
-          'fg-' + type : type;
-        list.push({r, ch, u, b});
+        /* pause after ~8ms of scanning and re-validate the token; the
+           check runs before the next exec so an aborted scan never
+           touches the shared matchers again */
+        if (cooperative && performance.now() - mark > 8) {
+          await yieldNow();
+          if (id !== searchId || alive === false) {
+            return null;
+          }
+          mark = performance.now();
+        }
       }
-      // register the fresh ranges; this also drops the stale ones
+      return list;
+    };
+
+    /* the only writer of a document's registries; replacing the old
+       list in one step keeps the previous highlights visible until
+       the new result is ready (no blank/flicker period) */
+    const commitDoc = (doc, list) => {
       const highlights = scope.get(doc).highlights;
       for (const highlight of highlights.values()) {
         highlight.clear();
@@ -456,7 +485,6 @@
           highlights.get('deco-b').add(r);
         }
       }
-      return list;
     };
 
     const rebuildRanges = () => {
@@ -539,8 +567,13 @@
     };
 
     /* re-highlight a single document after its content changed */
-    const refreshDoc = doc => {
+    const refreshDoc = async doc => {
       if (alive === false || last === null || doc.hidden) {
+        return;
+      }
+      // a search owns the registries; try again once it committed
+      if (busy) {
+        schedule(doc);
         return;
       }
       const cache = caches.get(doc);
@@ -554,7 +587,11 @@
         return; // the attribute changes did not alter the rendered text
       }
       const {request, matchers} = last;
-      docRanges.set(doc, highlightDoc(doc, request, matchers));
+      const list = await highlightDoc(doc, request, matchers, searchId, false);
+      if (list === null) {
+        return; // superseded mid-scan; the new search commits instead
+      }
+      docRanges.set(doc, list);
       rebuildRanges();
       refreshActivate(doc);
       postStat();
@@ -594,55 +631,97 @@
     };
     document.addEventListener('visibilitychange', onVisibility);
 
-    /* clean old results, parse the query and highlight every document */
-    const runSearch = (request, scroll = true) => {
-      for (const doc of docs) {
-        clearDoc(doc);
-      }
-      ranges.clear();
-      docRanges.clear();
-      docStart.clear();
+    /* parse the query and highlight every document; asynchronous. the
+       previous result stays visible and untouched while the new lists
+       are computed, and everything is swapped in a single commit, so
+       there is no blank period in between. the generation token makes
+       a newer search (or a disconnect) abort this one before it can
+       commit. an empty query skips the snapshot/index construction
+       entirely and only commits the clear */
+    const runSearch = async (request, scroll = true) => {
+      const id = ++searchId;
+      busy = true;
+      try {
+        // extract keywords
+        const {keywords, ignored} = parse(request);
 
-      // extract keywords
-      const {keywords, ignored} = parse(request);
+        // per-keyword feedback; a bad keyword is reported and skipped
+        // while the rest of the query keeps working
+        const warns = [];
+        for (const keyword of ignored) {
+          warns.push('"' + keyword + '" (too short)');
+        }
 
-      // per-keyword feedback; a bad keyword is reported and skipped
-      // while the rest of the query keeps working
-      const warns = [];
-      for (const keyword of ignored) {
-        warns.push('"' + keyword + '" (too short)');
-      }
+        const {matchers, warns: mwarns} = buildMatchers(keywords,
+          warn => warns.push(warn));
+        warns.push(...mwarns);
 
-      const {matchers, warns: mwarns} = buildMatchers(keywords,
-        warn => warns.push(warn));
-      warns.push(...mwarns);
+        // nothing is searchable while the query had keywords; report as
+        // a hard error. an empty query keeps the old silent 0/0 behavior
+        if (matchers.length === 0 && warns.length) {
+          // an invalid query removes the previous result right away
+          for (const doc of docs) {
+            commitDoc(doc, []);
+          }
+          ranges.clear();
+          docRanges.clear();
+          docStart.clear();
+          port.postMessage({
+            method: 'clean',
+            clean: 'No valid keywords. ' + joinWarns(warns)
+          });
+          return;
+        }
+        last = {request, matchers};
 
-      // nothing is searchable while the query had keywords; report as
-      // a hard error. an empty query keeps the old silent 0/0 behavior
-      if (matchers.length === 0 && warns.length) {
-        port.postMessage({
-          method: 'clean',
-          clean: 'No valid keywords. ' + joinWarns(warns)
+        /* compute every document before touching any registry; an
+           empty query (no matchers) needs no snapshot at all */
+        const lists = new Map();
+        for (const doc of docs) {
+          const list = matchers.length ?
+            await highlightDoc(doc, request, matchers, id, true) : [];
+          if (list === null) {
+            return; // stale token: a newer search owns the registries
+          }
+          lists.set(doc, list);
+          // pause between documents so a multi-frame page cannot build
+          // one long task out of many fast documents
+          if (matchers.length) {
+            await yieldNow();
+            if (id !== searchId || alive === false) {
+              return;
+            }
+          }
+        }
+
+        /* single commit: clear once, register the new ranges, swap the
+           flat numbering and activate in one synchronous step */
+        ranges.clear();
+        docRanges.clear();
+        docStart.clear();
+        for (const doc of docs) {
+          const list = lists.get(doc);
+          docRanges.set(doc, list);
+          commitDoc(doc, list);
+        }
+        rebuildRanges();
+
+        // activate
+        activate(scroll, request.prefs);
+        postStat({
+          warn: joinWarns(warns),
+          warnCount: warns.length
         });
-        return;
       }
-      last = {request, matchers};
-
-      /* highlight */
-      for (const doc of docs) {
-        docRanges.set(doc, highlightDoc(doc, request, matchers));
+      finally {
+        // a superseded search leaves the flag to its successor
+        if (id === searchId) {
+          busy = false;
+        }
       }
-      rebuildRanges();
-
-      // activate
-      activate(scroll, request.prefs);
-      postStat({
-        warn: joinWarns(warns),
-        warnCount: warns.length
-      });
     };
 
-    port.onMessage.addListener(request => {
+    port.onMessage.addListener(async request => {
       if (request.method === 'persistent') {
         persistent = true;
       }
@@ -654,29 +733,35 @@
         // the last search is rebuilt first, so navigation cannot use
         // ranges that point into replaced or detached nodes. only the
         // stale documents are rebuilt so the surviving matches keep
-        // their flat numbering
-        let stale = false;
-        if (last) {
-          for (const doc of docs) {
-            const cache = caches.get(doc);
-            if (!cache) {
-              continue;
+        // their flat numbering. while a search is computing, the
+        // rebuild is skipped and the still-registered previous ranges
+        // are used; the incoming commit re-validates the offset by
+        // text like any full search does
+        if (busy === false) {
+          let stale = false;
+          if (last) {
+            for (const doc of docs) {
+              const cache = caches.get(doc);
+              if (!cache) {
+                continue;
+              }
+              // an attribute-only mutation needs verification; a content
+              // mutation is stale for sure
+              if (cache.dirty === false && cache.suspect &&
+                  verifySuspect(doc, cache)) {
+                continue;
+              }
+              if (cache.dirty) {
+                stale = true;
+                docRanges.set(doc, await highlightDoc(doc, last.request,
+                  last.matchers, searchId, false) || []);
+              }
             }
-            // an attribute-only mutation needs verification; a content
-            // mutation is stale for sure
-            if (cache.dirty === false && cache.suspect &&
-                verifySuspect(doc, cache)) {
-              continue;
+            if (stale) {
+              rebuildRanges();
+              // re-validate the remembered offset like a full search does
+              activate(false, last.request.prefs);
             }
-            if (cache.dirty) {
-              stale = true;
-              docRanges.set(doc, highlightDoc(doc, last.request, last.matchers));
-            }
-          }
-          if (stale) {
-            rebuildRanges();
-            // re-validate the remembered offset like a full search does
-            activate(false, last.request.prefs);
           }
         }
         if (ranges.size === 0) {
