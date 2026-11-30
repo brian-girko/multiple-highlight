@@ -107,7 +107,8 @@
   const getContent = (doc, onMutate) => {
     let cache = caches.get(doc);
     if (!cache) {
-      cache = {parsed: '', raw: '', index: [], lower: undefined, dirty: true, suspect: false, observer: null};
+      cache = {parsed: '', raw: '', index: [], lower: undefined, result: null,
+        sig: null, dirty: true, suspect: false, observer: null};
       caches.set(doc, cache);
     }
     if (cache.dirty === false && cache.suspect && verifySuspect(doc, cache)) {
@@ -125,6 +126,11 @@
       // the literal matcher derives its lowercased snapshot from the
       // parsed content; invalidate it whenever the content is rebuilt
       cache.lower = undefined;
+      // cached match results describe the previous content; a rebuild
+      // invalidates both the ranges and the signature they were
+      // computed for
+      cache.result = null;
+      cache.sig = null;
       // the node <-> parsed-offset mapping does not depend on the query;
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
@@ -264,13 +270,20 @@
       scope.set(doc, {selection, highlights});
     }
 
-    /* ranges of the last search; the ranges are grouped per document
-       (in docs order) so that a single document can be re-highlighted
-       on DOM mutation while the flat numbering stays consistent */
-    const ranges = new Map();
-    const docRanges = new Map(); // doc -> [{r, ch, u, b}, ...]
-    const docStart = new Map(); // doc -> first flat index in ranges
-    let last = null; // {request, matchers} of the last successful search
+    /* matches of the last search, grouped per document (in docs order)
+       so that a single document can be re-highlighted on DOM mutation
+       while the flat numbering stays consistent. each item is a
+       lightweight descriptor {r, ch, u, b, text, occ, start, end}: the
+       range carries the node identity, text + parsed offsets + the
+       occurrence ordinal identify the match without serializing any
+       Range. docTexts indexes the descriptors by text for a direct
+       occurrence lookup, docStart holds the first flat index of every
+       document (prefix offsets); there is no duplicate flat map */
+    const docRanges = new Map(); // doc -> [descriptor, ...]
+    const docTexts = new Map(); // doc -> Map(text -> [local index, ...])
+    const docStart = new Map(); // doc -> first flat index
+    let total = 0; // number of matches across all documents
+    let last = null; // {request, matchers, sig} of the last successful search
     // generation token of the running search; a newer search or a
     // disconnect invalidates it so the stale search aborts uncommitted
     let searchId = 0;
@@ -379,7 +392,7 @@
         port.postMessage({
           method: 'stat',
           offset: self.gyhJud.offset,
-          total: ranges.size,
+          total,
           ...extra
         });
       }
@@ -388,13 +401,17 @@
 
     /* compute the matches of one document; pure: no registry is
        touched here, the result is committed later by commitDoc.
-       returns the list in flat order, or null when a newer search (or
-       a disconnect) invalidated the token and this scan is abandoned.
+       returns {list, texts} (the descriptors in flat order plus the
+       text index), or null when a newer search (or a disconnect)
+       invalidated the token and this scan is abandoned. sig is the
+       normalized query signature; an unchanged document with the same
+       signature reuses its memoized result instead of rescanning.
        a cooperative scan yields to the event loop in chunks so a huge
        document cannot block input; the single-document scans of the
        auto-refresh and the navigation rebuild stay synchronous to
        keep their commits ordered with the rest of the pipeline */
-    const highlightDoc = async (doc, request, matchers, id, cooperative) => {
+    const highlightDoc = async (doc, request, matchers, id, cooperative,
+      sig = null) => {
       // matchers are shared across documents; reset their scan
       // positions and re-register the exhausted ones. the merged state
       // below is per call so concurrent scans cannot share positions
@@ -439,9 +456,20 @@
 
       const auto = request.prefs['auto-refresh'] === true;
       const content = getContent(doc, auto ? onMutate : null);
+      // an unchanged document with the identical normalized query
+      // reuses its memoized result; the cached ranges still point at
+      // live nodes because no content mutation happened in between
+      if (sig !== null && content.sig === sig && content.result) {
+        return content.result;
+      }
       // without usable entries no match can be bracketed to a node
       if (content.index.length === 0) {
-        return [];
+        const empty = {list: [], texts: new Map()};
+        if (sig !== null) {
+          content.result = empty;
+          content.sig = sig;
+        }
+        return empty;
       }
 
       const f = search(merged, {
@@ -452,6 +480,7 @@
         }
       });
       const list = [];
+      const texts = new Map(); // matched text -> [local index, ...]
       let mark = performance.now();
       for (;;) {
         const match = f.next();
@@ -470,7 +499,30 @@
           const b = command.includes('b');
           const ch = (u || b) && command.includes('h') === false ?
             'fg-' + type : type;
-          list.push({r, ch, u, b});
+          // lightweight descriptor: the range carries the node
+          // identity, text + parsed offsets + the occurrence ordinal
+          // identify the match (no Range.toString() later); the
+          // ordinal is the position among the equal texts of the
+          // document, recorded here in one pass
+          const text = match.value.match[0];
+          const locals = texts.get(text);
+          const occ = locals ? locals.length : 0;
+          if (locals) {
+            locals.push(list.length);
+          }
+          else {
+            texts.set(text, [list.length]);
+          }
+          list.push({
+            r,
+            ch,
+            u,
+            b,
+            text,
+            occ,
+            start: match.value.start,
+            end: match.value.end
+          });
         }
         /* pause after ~8ms of scanning and re-validate the token; the
            check runs before the next exec so an aborted scan never
@@ -483,7 +535,13 @@
           mark = performance.now();
         }
       }
-      return list;
+      const result = {list, texts};
+      if (sig !== null) {
+        // memoize for the next identical search over unchanged content
+        content.result = result;
+        content.sig = sig;
+      }
+      return result;
     };
 
     /* the only writer of a document's registries; replacing the old
@@ -506,46 +564,78 @@
       }
     };
 
-    const rebuildRanges = () => {
-      ranges.clear();
-      docStart.clear();
+    /* prefix offsets and the flat match count; O(docs), no per-match
+       work. called after any per-document list changed */
+    const recalculate = () => {
       let n = 0;
       for (const doc of docs) {
         docStart.set(doc, n);
-        for (const item of docRanges.get(doc) || []) {
-          ranges.set(n++, item.r);
-        }
+        n += (docRanges.get(doc) || []).length;
       }
+      total = n;
     };
 
-    /* activate the range at self.gyhJud.offset; validate compares the
-       remembered match text with the text at the offset so a rebuilt
-       list (fresh search) cannot point at an unrelated match */
+    /* resolve a flat index to {doc, docIndex, item}; the per-document
+       arrays plus prefix offsets make this O(docs) instead of the
+       O(matches) rebuild of a flat range map */
+    const locate = index => {
+      for (let i = 0; i < docs.length; i += 1) {
+        const doc = docs[i];
+        const list = docRanges.get(doc) || [];
+        const start = docStart.get(doc) || 0;
+        if (index < start + list.length) {
+          return {doc, docIndex: i, item: list[index - start]};
+        }
+      }
+      return null;
+    };
+
+    /* a remembered match is identified by its text and its occurrence
+       ordinal within the document, so repeated identical match text is
+       no longer ambiguous; state written by an older version carries
+       no occurrence and is validated by text alone */
+    const sameMatch = item => !!item && item.text === self.gyhJud.match &&
+      (self.gyhJud.occ === undefined || item.occ === self.gyhJud.occ);
+
+    /* record the identity of the active match; plain data that
+       survives a script re-injection */
+    const remember = item => {
+      self.gyhJud.match = item.text;
+      self.gyhJud.occ = item.occ;
+    };
+
+    /* activate the match at self.gyhJud.offset; validate compares the
+       remembered (text, occurrence) identity with the descriptor at
+       the offset so a rebuilt list (fresh search) cannot point at an
+       unrelated match */
     const activate = (scroll, prefs, validate = true) => {
-      if (ranges.size) {
-        if (self.gyhJud.offset >= ranges.size) {
+      if (total) {
+        if (self.gyhJud.offset >= total) {
           self.gyhJud.offset = 0;
         }
-        if (validate && self.gyhJud.offset > 0) {
-          const r = ranges.get(self.gyhJud.offset);
-          if (self.gyhJud.match !== r.toString()) {
-            self.gyhJud.offset = 0;
-          }
+        let located = locate(self.gyhJud.offset);
+        if (located === null) { // defensive: index and offset disagree
+          self.gyhJud.offset = 0;
+          located = locate(0);
+        }
+        if (validate && self.gyhJud.offset > 0 &&
+            sameMatch(located.item) === false) {
+          self.gyhJud.offset = 0;
+          located = locate(0);
         }
         // activate
-        const r = ranges.get(self.gyhJud.offset);
-        self.gyhJud.match = r.toString();
+        remember(located.item);
         clearSelections();
-        const doc = r.startContainer.ownerDocument;
-        scope.get(doc).selection.add(r);
+        scope.get(located.doc).selection.add(located.item.r);
         // navigate
         if (scroll) {
-          scrollRangeIntoViewIfNeeded(r, prefs);
+          scrollRangeIntoViewIfNeeded(located.item.r, prefs);
         }
       }
       else {
         self.gyhJud.offset = 0;
         delete self.gyhJud.match;
+        delete self.gyhJud.occ;
         clearSelections();
       }
     };
@@ -553,36 +643,40 @@
     /* keep the active match stable after a background refresh of one
        document; no scrolling is performed */
     const refreshActivate = doc => {
-      if (ranges.size === 0) {
+      if (total === 0) {
         activate(false);
         return;
       }
       const match = self.gyhJud.match;
       let target = -1;
-      // the active range survived the refresh at the same position
-      if (match && ranges.get(self.gyhJud.offset)?.toString() === match) {
-        target = self.gyhJud.offset;
-      }
-      else if (match) {
-        // look for the same text in the refreshed document's ranges
-        const list = docRanges.get(doc) || [];
-        for (let i = 0; i < list.length; i += 1) {
-          if (list[i].r.toString() === match) {
-            target = docStart.get(doc) + i;
-            break;
+      if (match) {
+        // the active match survived the refresh at the same position
+        const located = locate(self.gyhJud.offset);
+        if (sameMatch(located?.item)) {
+          target = self.gyhJud.offset;
+        }
+        else {
+          // resolve the remembered text within the refreshed document
+          // from the per-document text index; no Range serialization
+          const locals = docTexts.get(doc)?.get(match);
+          if (locals?.length) {
+            // prefer the same occurrence, fall back to the first one
+            const local = self.gyhJud.occ !== undefined &&
+                locals[self.gyhJud.occ] !== undefined ?
+              locals[self.gyhJud.occ] : locals[0];
+            target = docStart.get(doc) + local;
           }
         }
       }
       // fall back to the nearest surviving match
       if (target === -1) {
-        target = Math.min(self.gyhJud.offset, ranges.size - 1);
+        target = Math.min(self.gyhJud.offset, total - 1);
       }
       self.gyhJud.offset = target;
-      const r = ranges.get(target);
-      self.gyhJud.match = r.toString();
+      const located = locate(target);
+      remember(located.item);
       clearSelections();
-      const d = r.startContainer.ownerDocument;
-      scope.get(d).selection.add(r);
+      scope.get(located.doc).selection.add(located.item.r);
     };
 
     /* re-highlight a single document after its content changed */
@@ -605,13 +699,15 @@
       if (cache.dirty === false && verifySuspect(doc, cache)) {
         return; // the attribute changes did not alter the rendered text
       }
-      const {request, matchers} = last;
-      const list = await highlightDoc(doc, request, matchers, searchId, false);
-      if (list === null) {
+      const {request, matchers, sig} = last;
+      const out = await highlightDoc(doc, request, matchers, searchId, false,
+        sig);
+      if (out === null) {
         return; // superseded mid-scan; the new search commits instead
       }
-      docRanges.set(doc, list);
-      rebuildRanges();
+      docRanges.set(doc, out.list);
+      docTexts.set(doc, out.texts);
+      recalculate();
       refreshActivate(doc);
       postStat();
     };
@@ -682,27 +778,37 @@
           for (const doc of docs) {
             commitDoc(doc, []);
           }
-          ranges.clear();
           docRanges.clear();
+          docTexts.clear();
           docStart.clear();
+          total = 0;
           port.postMessage({
             method: 'clean',
             clean: 'No valid keywords. ' + joinWarns(warns)
           });
           return;
         }
-        last = {request, matchers};
+        last = {
+          request,
+          matchers,
+          /* normalized query signature: the keywords in query order
+             plus the separator and min-length; an identical signature
+             over unchanged content reuses the memoized match lists */
+          sig: request.separator + '\u0000' + [...keywords].join('\u0000') +
+            '\u0000' + request.prefs['min-length']
+        };
 
         /* compute every document before touching any registry; an
            empty query (no matchers) needs no snapshot at all */
         const lists = new Map();
         for (const doc of docs) {
-          const list = matchers.length ?
-            await highlightDoc(doc, request, matchers, id, true) : [];
-          if (list === null) {
+          const out = matchers.length ?
+            await highlightDoc(doc, request, matchers, id, true, last.sig) :
+            {list: [], texts: new Map()};
+          if (out === null) {
             return; // stale token: a newer search owns the registries
           }
-          lists.set(doc, list);
+          lists.set(doc, out);
           // pause between documents so a multi-frame page cannot build
           // one long task out of many fast documents
           if (matchers.length) {
@@ -715,15 +821,16 @@
 
         /* single commit: clear once, register the new ranges, swap the
            flat numbering and activate in one synchronous step */
-        ranges.clear();
         docRanges.clear();
+        docTexts.clear();
         docStart.clear();
         for (const doc of docs) {
-          const list = lists.get(doc);
+          const {list, texts} = lists.get(doc);
           docRanges.set(doc, list);
+          docTexts.set(doc, texts);
           commitDoc(doc, list);
         }
-        rebuildRanges();
+        recalculate();
 
         // activate
         activate(scroll, request.prefs);
@@ -772,18 +879,23 @@
               }
               if (cache.dirty) {
                 stale = true;
-                docRanges.set(doc, await highlightDoc(doc, last.request,
-                  last.matchers, searchId, false) || []);
+                const out = await highlightDoc(doc, last.request,
+                  last.matchers, searchId, false, last.sig);
+                // an abandoned scan keeps the previous list
+                if (out) {
+                  docRanges.set(doc, out.list);
+                  docTexts.set(doc, out.texts);
+                }
               }
             }
             if (stale) {
-              rebuildRanges();
+              recalculate();
               // re-validate the remembered offset like a full search does
               activate(false, last.request.prefs);
             }
           }
         }
-        if (ranges.size === 0) {
+        if (total === 0) {
           postStat();
           return;
         }
@@ -791,12 +903,12 @@
         // search or auto-refresh) may have shifted the indices; from an
         // invalid position navigation restarts at the first match
         if (self.gyhJud.offset > 0) {
-          const r = ranges.get(self.gyhJud.offset);
-          if (!r || self.gyhJud.match !== r.toString()) {
+          const located = locate(self.gyhJud.offset);
+          if (sameMatch(located?.item) === false) {
             self.gyhJud.offset = 0;
           }
         }
-        const size = ranges.size;
+        const size = total;
         self.gyhJud.offset = (size + self.gyhJud.offset + (request.type === 'forward' ? +1 : -1)) % size;
         // activate; no validation: the offset was checked above and the
         // new position is the one this navigation chose
