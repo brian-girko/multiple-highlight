@@ -70,9 +70,19 @@ chrome.commands.onCommand.addListener(async command => {
             'min-length': prefs['min-length'],
             'auto-refresh': prefs['auto-refresh'],
             'native-selection': prefs['native-selection'],
-            'scroll-into-view': prefs['scroll-into-view']
+            'scroll-into-view': prefs['scroll-into-view'],
+            'keyword-colors': prefs['keyword-colors']
           },
           origin: 'background'
+        });
+        // persist the mutated keyword-colors map the controller
+        // reports back through the stat message
+        port.onMessage.addListener(request => {
+          if (request.method === 'stat' && request.keywordColors) {
+            chrome.storage.local.set({
+              'keyword-colors': request.keywordColors
+            });
+          }
         });
       }
     }

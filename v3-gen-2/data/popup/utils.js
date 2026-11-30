@@ -18,6 +18,12 @@ const utils = {
     'history-cache': {},
     'history-period': 10 * 24 * 60 * 60 * 1000,
     'history-mode': 'url', // url, hostname, global
+    /* global keyword -> color-slot map; every entry is [letter, lastUsed]
+       and a keyword keeps its letter (its color) across searches, pages
+       and sessions instead of taking the color of its position in the
+       query. mutated in place by the injected controller, persisted by
+       the senders (popup and worker) through the stat report */
+    'keyword-colors': {},
     'colors': {
       'a': ['#666666', '#ffff00'],
       'b': ['#666666', '#ffc501'],
