@@ -47,6 +47,42 @@
     }
   };
 
+  /* per-document content cache; invalidation is handled by a one-shot
+     MutationObserver that dies on its first callback and is regenerated
+     whenever the cached content is rebuilt */
+  const caches = new WeakMap(); // doc -> {parsed, raw, dirty, observer}
+
+  const observe = (doc, cache) => {
+    const observer = new MutationObserver(() => {
+      cache.dirty = true;
+      observer.disconnect(); // one-shot: kill on first dirty call
+    });
+    observer.observe(doc, { // document node: catches body replacement too
+      childList: true,
+      characterData: true,
+      subtree: true,
+      attributes: true
+    });
+    return observer;
+  };
+
+  const getContent = doc => {
+    let cache = caches.get(doc);
+    if (!cache) {
+      cache = {parsed: '', raw: '', dirty: true, observer: null};
+      caches.set(doc, cache);
+    }
+    if (cache.dirty) {
+      cache.observer?.disconnect(); // should already be dead
+      cache.observer = null;
+      cache.parsed = doc.body.innerText;
+      cache.raw = doc.body.textContent;
+      cache.dirty = false;
+      cache.observer = observe(doc, cache); // regenerate fresh observer when we cache
+    }
+    return cache;
+  };
+
   const parse = request => {
     const {query, separator, prefs} = request;
     const keywords = new Set();
@@ -207,10 +243,7 @@
             }
           };
 
-          const content = {
-            parsed: doc.body.innerText,
-            raw: doc.body.textContent
-          };
+          const content = getContent(doc);
 
           const f = search(regep, {
             element: doc.body,
