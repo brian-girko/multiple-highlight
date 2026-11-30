@@ -49,12 +49,18 @@
 
   /* per-document content cache; invalidation is handled by a one-shot
      MutationObserver that dies on its first callback and is regenerated
-     whenever the cached content is rebuilt */
+     whenever the cached content is rebuilt. With the auto-refresh
+     preference enabled the observer stays alive instead and the caller
+     schedules a debounced re-highlight of the mutated document */
   const caches = new WeakMap(); // doc -> {parsed, raw, index, dirty, observer}
 
-  const observe = (doc, cache) => {
-    const observer = new MutationObserver(() => {
+  const observe = (doc, cache, onMutate) => {
+    const observer = new MutationObserver(records => {
       cache.dirty = true;
+      if (onMutate) {
+        onMutate(records, doc); // stays registered until the rebuild
+        return;
+      }
       observer.disconnect(); // one-shot: kill on first dirty call
     });
     observer.observe(doc, { // document node: catches body replacement too
@@ -66,15 +72,19 @@
     return observer;
   };
 
-  const getContent = doc => {
+  const getContent = (doc, onMutate) => {
     let cache = caches.get(doc);
     if (!cache) {
       cache = {parsed: '', raw: '', index: [], lower: undefined, dirty: true, observer: null};
       caches.set(doc, cache);
     }
     if (cache.dirty) {
-      cache.observer?.disconnect(); // should already be dead
+      cache.observer?.disconnect(); // kills persistent observers of a rebuild
       cache.observer = null;
+      // register the observer before taking the snapshot: a mutation
+      // that happens while the snapshot is taken would otherwise never
+      // be reported and the cache would be born stale
+      cache.observer = observe(doc, cache, onMutate);
       cache.parsed = doc.body.innerText;
       cache.raw = doc.body.textContent;
       // the literal matcher derives its lowercased snapshot from the
@@ -84,7 +94,6 @@
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
       cache.dirty = false;
-      cache.observer = observe(doc, cache); // regenerate fresh observer when we cache
     }
     return cache;
   };
@@ -150,6 +159,7 @@
 
   const connect = port => {
     let persistent = false;
+    let alive = true;
 
     const docs = [document];
     for (let i = 0; i < self.frames.length; i+=1) {
@@ -193,9 +203,40 @@
       scope.set(doc, {selection, highlights});
     }
 
+    /* ranges of the last search; the ranges are grouped per document
+       (in docs order) so that a single document can be re-highlighted
+       on DOM mutation while the flat numbering stays consistent */
     const ranges = new Map();
+    const docRanges = new Map(); // doc -> [{r, ch, u, b}, ...]
+    const docStart = new Map(); // doc -> first flat index in ranges
+    let last = null; // {request, matchers} of the last successful search
+
+    // per-document debounce timers of the auto-refresh
+    const timers = new Map(); // doc -> timeout id
+
+    const clearDoc = doc => {
+      const s = scope.get(doc);
+      for (const highlight of s.highlights.values()) {
+        highlight.clear();
+      }
+      s.selection.clear();
+    };
+    const clearSelections = () => {
+      for (const doc of docs) {
+        scope.get(doc).selection.clear();
+      }
+    };
 
     const disconnect = () => {
+      alive = false;
+      for (const id of timers.values()) {
+        clearTimeout(id);
+      }
+      timers.clear();
+      // stop the per-document observers; the port is gone
+      for (const doc of docs) {
+        caches.get(doc)?.observer?.disconnect();
+      }
       if (persistent === false) {
         for (const doc of docs) {
           for (const highlight of scope.get(doc).highlights.values()) {
@@ -207,211 +248,361 @@
       for (const doc of docs) {
         scope.get(doc).selection.clear();
       }
+      document.removeEventListener('visibilitychange', onVisibility);
       chrome.runtime.onConnect.removeListener(connect);
     };
+
+    // build the per-keyword matchers; they do not depend on the
+    // document. keywords with the r command are real regexps,
+    // everything else is a literal case-insensitive scan
+    const buildMatchers = keywords => {
+      const warns = [];
+      const matchers = [];
+      for (const m of matrix(keywords)) {
+        // a command without any known letter (r, u, b, h) is likely a
+        // typo; keep the lenient literal search but report it
+        if (m.command && /[rubh]/.test(m.command) === false) {
+          warns.push('"' + m.keyword + '" (unknown command)');
+        }
+        if (m.command.includes('r')) {
+          try {
+            const regexp = new RegExp(m.pk, 'ig');
+            matchers.push({
+              command: m.command,
+              type: m.type,
+              exec(parsed) {
+                return regexp.exec(parsed);
+              },
+              reset() {
+                regexp.lastIndex = 0;
+              }
+            });
+          }
+          catch (e) {
+            warns.push('"' + m.keyword + '" (invalid regexp)');
+          }
+        }
+        else {
+          const matcher = literal(m.pk);
+          matcher.command = m.command;
+          matcher.type = m.type;
+          matchers.push(matcher);
+        }
+      }
+      return {matchers, warns};
+    };
+
+    // convert multiple matchers to a single one; regexps and matches
+    // are reset per document in highlightDoc below
+    let regexps = null;
+    const matches = new Map();
+    const merged = {
+      exec(parsed, content) {
+        // update all matchers
+        for (const [m, reg] of regexps) {
+          if (matches.has(reg) === false) {
+            const r = reg.exec(parsed, content);
+            if (r) {
+              r.command = reg.command;
+              r.type = reg.type;
+              matches.set(reg, r);
+            }
+            else {
+              regexps.delete(m);
+            }
+          }
+        }
+        // find the first occurrence
+        let first; // nearest match
+        for (const [reg, m] of matches) {
+          if (!first || m.index < first.m.index) {
+            first = {m, reg};
+          }
+        }
+        if (first) {
+          matches.delete(first.reg);
+          return first.m;
+        }
+      }
+    };
+
+    const postStat = extra => {
+      if (alive === false) {
+        return;
+      }
+      try {
+        port.postMessage({
+          method: 'stat',
+          offset: self.gyhJud.offset,
+          total: ranges.size,
+          ...extra
+        });
+      }
+      catch (e) {}
+    };
+
+    /* highlight one document; returns its matches in flat order */
+    const highlightDoc = (doc, request, matchers) => {
+      // matchers are shared across documents; reset their scan
+      // positions and re-register the exhausted ones
+      regexps = new Map();
+      for (const reg of matchers) {
+        reg.reset();
+        regexps.set(reg, reg);
+      }
+      matches.clear();
+
+      const auto = request.prefs['auto-refresh'] === true;
+      const content = getContent(doc, auto ? onMutate : null);
+
+      const f = search(merged, {
+        content,
+        index: content.index,
+        validate(m) {
+          return m[0].length >= request.prefs['min-length'];
+        }
+      });
+      const list = [];
+      for (;;) {
+        const match = f.next();
+        if (match.done) {
+          break;
+        }
+
+        const r = range(content.parsed, match.value);
+        // skip matches that cannot be mapped onto visible nodes
+        if (!r) {
+          continue;
+        }
+        // gen-1 semantics: u/b keywords drop the background
+        // highlight unless the h command enables it; decorations
+        // compose with either style
+        const {type, command} = match.value.match;
+        const u = command.includes('u');
+        const b = command.includes('b');
+        const ch = (u || b) && command.includes('h') === false ?
+          'fg-' + type : type;
+        list.push({r, ch, u, b});
+      }
+      // register the fresh ranges; this also drops the stale ones
+      const highlights = scope.get(doc).highlights;
+      for (const highlight of highlights.values()) {
+        highlight.clear();
+      }
+      scope.get(doc).selection.clear();
+      for (const {r, ch, u, b} of list) {
+        highlights.get(ch).add(r);
+        if (u) {
+          highlights.get('deco-u').add(r);
+        }
+        if (b) {
+          highlights.get('deco-b').add(r);
+        }
+      }
+      return list;
+    };
+
+    const rebuildRanges = () => {
+      ranges.clear();
+      docStart.clear();
+      let n = 0;
+      for (const doc of docs) {
+        docStart.set(doc, n);
+        for (const item of docRanges.get(doc) || []) {
+          ranges.set(n++, item.r);
+        }
+      }
+    };
+
+    /* activate the range at self.gyhJud.offset */
+    const activate = (scroll, prefs) => {
+      if (ranges.size) {
+        if (self.gyhJud.offset >= ranges.size) {
+          self.gyhJud.offset = 0;
+        }
+        if (self.gyhJud.offset > 0) {
+          const r = ranges.get(self.gyhJud.offset);
+          if (self.gyhJud.match !== r.toString()) {
+            self.gyhJud.offset = 0;
+          }
+        }
+        // activate
+        const r = ranges.get(self.gyhJud.offset);
+        self.gyhJud.match = r.toString();
+        clearSelections();
+        const doc = r.startContainer.ownerDocument;
+        scope.get(doc).selection.add(r);
+        // navigate
+        if (scroll) {
+          scrollRangeIntoViewIfNeeded(r, prefs);
+        }
+      }
+      else {
+        self.gyhJud.offset = 0;
+        delete self.gyhJud.match;
+        clearSelections();
+      }
+    };
+
+    /* keep the active match stable after a background refresh of one
+       document; no scrolling is performed */
+    const refreshActivate = doc => {
+      if (ranges.size === 0) {
+        activate(false);
+        return;
+      }
+      const match = self.gyhJud.match;
+      let target = -1;
+      // the active range survived the refresh at the same position
+      if (match && ranges.get(self.gyhJud.offset)?.toString() === match) {
+        target = self.gyhJud.offset;
+      }
+      else if (match) {
+        // look for the same text in the refreshed document's ranges
+        const list = docRanges.get(doc) || [];
+        for (let i = 0; i < list.length; i += 1) {
+          if (list[i].r.toString() === match) {
+            target = docStart.get(doc) + i;
+            break;
+          }
+        }
+      }
+      // fall back to the nearest surviving match
+      if (target === -1) {
+        target = Math.min(self.gyhJud.offset, ranges.size - 1);
+      }
+      self.gyhJud.offset = target;
+      const r = ranges.get(target);
+      self.gyhJud.match = r.toString();
+      clearSelections();
+      const d = r.startContainer.ownerDocument;
+      scope.get(d).selection.add(r);
+    };
+
+    /* re-highlight a single document after its content changed */
+    const refreshDoc = doc => {
+      if (alive === false || last === null || doc.hidden) {
+        return;
+      }
+      const cache = caches.get(doc);
+      if (!cache || cache.dirty === false) {
+        return; // already rebuilt by a newer search
+      }
+      const {request, matchers} = last;
+      docRanges.set(doc, highlightDoc(doc, request, matchers));
+      rebuildRanges();
+      refreshActivate(doc);
+      postStat();
+    };
+
+    const schedule = doc => {
+      if (timers.has(doc)) {
+        return; // a refresh is already pending
+      }
+      timers.set(doc, setTimeout(() => {
+        timers.delete(doc);
+        refreshDoc(doc);
+      }, 300));
+    };
+
+    const onMutate = (records, doc) => {
+      if (last && last.request.prefs['auto-refresh'] === true) {
+        schedule(doc);
+      }
+    };
+
+    const onVisibility = () => {
+      // mutations of a hidden document are not refreshed; catch up
+      // when it becomes visible again
+      if (document.hidden === false && last) {
+        for (const doc of docs) {
+          const cache = caches.get(doc);
+          if (cache && cache.dirty) {
+            refreshDoc(doc);
+          }
+        }
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+
+    /* clean old results, parse the query and highlight every document */
+    const runSearch = (request, scroll = true) => {
+      for (const doc of docs) {
+        clearDoc(doc);
+      }
+      ranges.clear();
+      docRanges.clear();
+      docStart.clear();
+
+      // extract keywords
+      const {keywords, ignored} = parse(request);
+
+      // per-keyword feedback; a bad keyword is reported and skipped
+      // while the rest of the query keeps working
+      const warns = [];
+      for (const keyword of ignored) {
+        warns.push('"' + keyword + '" (too short)');
+      }
+
+      const {matchers, mwarns} = buildMatchers(keywords);
+      warns.push(...mwarns);
+
+      // nothing is searchable while the query had keywords; report as
+      // a hard error. an empty query keeps the old silent 0/0 behavior
+      if (matchers.length === 0 && warns.length) {
+        port.postMessage({
+          method: 'clean',
+          clean: 'No valid keywords. ' + joinWarns(warns)
+        });
+        return;
+      }
+      last = {request, matchers};
+
+      /* highlight */
+      for (const doc of docs) {
+        docRanges.set(doc, highlightDoc(doc, request, matchers));
+      }
+      rebuildRanges();
+
+      // activate
+      activate(scroll, request.prefs);
+      postStat({
+        warn: joinWarns(warns),
+        warnCount: warns.length
+      });
+    };
+
     port.onMessage.addListener(request => {
       if (request.method === 'persistent') {
         persistent = true;
       }
       else if (request.method === 'search' || request.method === 'reset') {
-        // clean old results
-        for (const doc of docs) {
-          for (const highlight of scope.get(doc).highlights.values()) {
-            highlight.clear();
-          }
-          scope.get(doc).selection.clear();
-        }
-        ranges.clear();
-        // extract keywords
-        const {keywords, ignored} = parse(request);
-
-        // per-keyword feedback; a bad keyword is reported and skipped
-        // while the rest of the query keeps working
-        const warns = [];
-        for (const keyword of ignored) {
-          warns.push('"' + keyword + '" (too short)');
-        }
-
-        const matches = new Map();
-
-        // generate matchers once per search; they do not depend on the
-        // document. keywords with the r command are real regexps,
-        // everything else is a literal case-insensitive scan
-        const matchers = [];
-        for (const m of matrix(keywords)) {
-          // a command without any known letter (r, u, b, h) is likely a
-          // typo; keep the lenient literal search but report it
-          if (m.command && /[rubh]/.test(m.command) === false) {
-            warns.push('"' + m.keyword + '" (unknown command)');
-          }
-          if (m.command.includes('r')) {
-            try {
-              const regexp = new RegExp(m.pk, 'ig');
-              matchers.push({
-                command: m.command,
-                type: m.type,
-                exec(parsed) {
-                  return regexp.exec(parsed);
-                },
-                reset() {
-                  regexp.lastIndex = 0;
-                }
-              });
-            }
-            catch (e) {
-              warns.push('"' + m.keyword + '" (invalid regexp)');
-            }
-          }
-          else {
-            const matcher = literal(m.pk);
-            matcher.command = m.command;
-            matcher.type = m.type;
-            matchers.push(matcher);
-          }
-        }
-        // nothing is searchable while the query had keywords; report as
-        // a hard error. an empty query keeps the old silent 0/0 behavior
-        if (matchers.length === 0 && warns.length) {
-          port.postMessage({
-            method: 'clean',
-            clean: 'No valid keywords. ' + joinWarns(warns)
-          });
-          return;
-        }
-        // convert multiple matchers to a single one; the per-document
-        // map is assigned in the loop below
-        let regexps = null;
-        const merged = {
-          exec(parsed, content) {
-            // update all matchers
-            for (const [m, reg] of regexps) {
-              if (matches.has(reg) === false) {
-                const r = reg.exec(parsed, content);
-                if (r) {
-                  r.command = reg.command;
-                  r.type = reg.type;
-                  matches.set(reg, r);
-                }
-                else {
-                  regexps.delete(m);
-                }
-              }
-            }
-            // find the first occurrence
-            let first; // nearest match
-            for (const [reg, m] of matches) {
-              if (!first || m.index < first.m.index) {
-                first = {m, reg};
-              }
-            }
-            if (first) {
-              matches.delete(first.reg);
-              return first.m;
-            }
-          }
-        };
-
-        /* highlight */
-        for (const doc of docs) {
-          // matchers are shared across documents; reset their scan
-          // positions and re-register the exhausted ones
-          regexps = new Map();
-          for (const reg of matchers) {
-            reg.reset();
-            regexps.set(reg, reg);
-          }
-          matches.clear();
-
-          const content = getContent(doc);
-
-          const f = search(merged, {
-            content,
-            index: content.index,
-            validate(m) {
-              return m[0].length >= request.prefs['min-length'];
-            }
-          });
-          for (;;) {
-            const match = f.next();
-            if (match.done) {
-              break;
-            }
-
-            const r = range(content.parsed, match.value);
-            // skip matches that cannot be mapped onto visible nodes
-            if (!r) {
-              continue;
-            }
-            // gen-1 semantics: u/b keywords drop the background
-            // highlight unless the h command enables it; decorations
-            // compose with either style
-            const {type, command} = match.value.match;
-            const u = command.includes('u');
-            const b = command.includes('b');
-            const ch = (u || b) && command.includes('h') === false ?
-              'fg-' + type : type;
-            const highlights = scope.get(doc).highlights;
-            highlights.get(ch).add(r);
-            if (u) {
-              highlights.get('deco-u').add(r);
-            }
-            if (b) {
-              highlights.get('deco-b').add(r);
-            }
-            ranges.set(ranges.size, r);
-          }
-        }
-
-        if (ranges.size) {
-          if (self.gyhJud.offset > ranges.size) {
-            self.gyhJud.offset = 0;
-          }
-          if (self.gyhJud.offset > 0) {
-            const r = ranges.get(self.gyhJud.offset);
-            if (self.gyhJud.match !== r.toString()) {
-              self.gyhJud.offset = 0;
-            }
-          }
-          // activate
-          const r = ranges.get(self.gyhJud.offset);
-          self.gyhJud.match = r.toString();
-          for (const doc of docs) {
-            scope.get(doc).selection.clear();
-          }
-          const doc = r.startContainer.ownerDocument;
-          scope.get(doc).selection.add(r);
-          // navigate
-          scrollRangeIntoViewIfNeeded(r, request.prefs);
-        }
-        else {
-          self.gyhJud.offset = 0;
-          delete self.gyhJud.match;
-        }
-        port.postMessage({
-          method: 'stat',
-          offset: self.gyhJud.offset,
-          total: ranges.size,
-          warn: joinWarns(warns),
-          warnCount: warns.length
-        });
+        runSearch(request, true);
       }
       else if (request.method === 'navigate') {
-        self.gyhJud.offset = (ranges.size + self.gyhJud.offset + (request.type === 'forward' ? +1 : -1)) % ranges.size;
-        port.postMessage({
-          method: 'stat',
-          offset: self.gyhJud.offset,
-          total: ranges.size
-        });
-        // activate
-        const r = ranges.get(self.gyhJud.offset);
-        self.gyhJud.match = r.toString();
+        // honor dirty caches: a document whose content changed since
+        // the last search is rebuilt first, so navigation cannot use
+        // ranges that point into replaced or detached nodes
+        let stale = false;
         for (const doc of docs) {
-          scope.get(doc).selection.clear();
+          const cache = caches.get(doc);
+          if (cache && cache.dirty) {
+            stale = true;
+            break;
+          }
         }
-        const doc = r.startContainer.ownerDocument;
-        scope.get(doc).selection.add(r);
-        // navigate
-        scrollRangeIntoViewIfNeeded(r, request.prefs);
+        if (stale && last) {
+          runSearch(last.request, false); // no scroll; navigate scrolls below
+        }
+        if (ranges.size === 0) {
+          postStat();
+          return;
+        }
+        const size = ranges.size;
+        self.gyhJud.offset = (size + self.gyhJud.offset + (request.type === 'forward' ? +1 : -1)) % size;
+        postStat();
+        // activate
+        activate(true, request.prefs);
       }
     });
     port.onDisconnect.addListener(disconnect);

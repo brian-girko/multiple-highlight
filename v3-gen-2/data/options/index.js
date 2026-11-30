@@ -4,6 +4,7 @@ const toast = document.getElementById('toast');
 
 const prefs = {
   'persistent': false,
+  'auto-refresh': false,
   'clean-on-esc': true,
   'close-on-esc': true,
   'datalist-enabled': true,
@@ -29,6 +30,7 @@ const prefs = {
 
 chrome.storage.local.get(prefs).then(prefs => {
   document.getElementById('persistent').checked = prefs.persistent;
+  document.getElementById('auto-refresh').checked = prefs['auto-refresh'];
   document.getElementById('clean-on-esc').checked = prefs['clean-on-esc'];
   document.getElementById('close-on-esc').checked = prefs['close-on-esc'];
   document.getElementById('datalist-enabled').checked = prefs['datalist-enabled'];
@@ -45,6 +47,7 @@ chrome.storage.local.get(prefs).then(prefs => {
 
 document.getElementById('save').addEventListener('click', () => chrome.storage.local.set({
   'persistent': document.getElementById('persistent').checked,
+  'auto-refresh': document.getElementById('auto-refresh').checked,
   'clean-on-esc': document.getElementById('clean-on-esc').checked,
   'close-on-esc': document.getElementById('close-on-esc').checked,
   'datalist-enabled': document.getElementById('datalist-enabled').checked,

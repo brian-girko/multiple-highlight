@@ -8,6 +8,7 @@ const utils = {
       'block': 'center'
     },
     'persistent': false,
+    'auto-refresh': false,
     'clean-on-esc': true,
     'close-on-esc': true,
     'datalist-enabled': true,
