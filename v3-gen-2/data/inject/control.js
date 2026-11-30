@@ -384,6 +384,113 @@
       return {matchers, warns};
     };
 
+    /* ordered merge of the per-keyword matchers into a single exec
+       stream; returns an exec(parsed, content) function that yields the
+       pending match with the lowest index. a binary min-heap keeps the
+       merge cost at O(log K) per emitted match instead of rescanning
+       every active matcher twice (the previous full scan over the
+       pending set); K is the number of keywords, so wide queries stop
+       paying a linear toll per match. the literal fast path of the
+       individual matchers (highlight.js) is untouched; only the merge
+       layer is replaced
+
+       state is per call (the caller creates a fresh merge per scan) so
+       concurrent scans cannot share positions. seeding is lazy: the
+       matchers are reset and asked for their first match on the first
+       exec, and afterwards exactly one matcher needs advancing per call
+       (the one whose match was consumed), so the pending set never
+       holds two matches of the same matcher. a match rejected by the
+       search generator (min-length, zero-length, unmappable range) is
+       simply not re-queued; the next exec advances its matcher again
+
+       ties on the same index resolve by push order, mirroring the
+       insertion order the previous full scan iterated, so the emitted
+       sequence (and with it the flat numbering and the occurrence
+       ordinals) is unchanged */
+    const mergeMatchers = matchers => {
+      const heap = []; // pending matches: {reg, m, at}
+      let at = 0; // monotonic push order for the tie-break
+      let seeded = false;
+      let due = null; // matcher whose consumed match is not re-queued yet
+
+      const less = (a, b) =>
+        a.m.index < b.m.index || (a.m.index === b.m.index && a.at < b.at);
+
+      const up = i => {
+        while (i > 0) {
+          const p = (i - 1) >> 1;
+          if (less(heap[i], heap[p]) === false) {
+            break;
+          }
+          const t = heap[i];
+          heap[i] = heap[p];
+          heap[p] = t;
+          i = p;
+        }
+      };
+      const down = () => {
+        for (let i = 0;;) {
+          const l = 2 * i + 1;
+          const r = l + 1;
+          let s = i;
+          if (l < heap.length && less(heap[l], heap[s])) {
+            s = l;
+          }
+          if (r < heap.length && less(heap[r], heap[s])) {
+            s = r;
+          }
+          if (s === i) {
+            break;
+          }
+          const t = heap[i];
+          heap[i] = heap[s];
+          heap[s] = t;
+          i = s;
+        }
+      };
+      const push = e => {
+        heap.push(e);
+        up(heap.length - 1);
+      };
+      // tag and enqueue one match of one matcher; a falsy result means
+      // the matcher is exhausted and never enters the heap again
+      const offer = (reg, r) => {
+        if (r) {
+          r.command = reg.command;
+          r.type = reg.type;
+          push({reg, m: r, at: at++});
+        }
+      };
+
+      return (parsed, content) => {
+        if (seeded === false) {
+          seeded = true;
+          for (const reg of matchers) {
+            if (reg.dead) {
+              continue; // retired by a zero-length match in an earlier scan
+            }
+            reg.reset();
+            offer(reg, reg.exec(parsed, content));
+          }
+        }
+        else if (due) {
+          offer(due, due.exec(parsed, content));
+          due = null;
+        }
+        if (heap.length === 0) {
+          return; // every matcher is exhausted
+        }
+        const top = heap[0];
+        const last = heap.pop();
+        if (heap.length) {
+          heap[0] = last;
+          down();
+        }
+        due = top.reg; // its next match fills the slot on the next call
+        return top.m;
+      };
+    };
+
     const postStat = extra => {
       if (alive === false) {
         return;
@@ -412,46 +519,11 @@
        keep their commits ordered with the rest of the pipeline */
     const highlightDoc = async (doc, request, matchers, id, cooperative,
       sig = null) => {
-      // matchers are shared across documents; reset their scan
-      // positions and re-register the exhausted ones. the merged state
-      // below is per call so concurrent scans cannot share positions
-      const regexps = new Map();
-      for (const reg of matchers) {
-        if (reg.dead) {
-          continue; // retired by a zero-length match in an earlier scan
-        }
-        reg.reset();
-        regexps.set(reg, reg);
-      }
-      const matches = new Map();
+      // matchers are shared across documents; their scan positions are
+      // reset when the merge seeds. the merged state is per call so
+      // concurrent scans cannot share positions
       const merged = {
-        exec(parsed, content) {
-          // update all matchers
-          for (const [m, reg] of regexps) {
-            if (matches.has(reg) === false) {
-              const r = reg.exec(parsed, content);
-              if (r) {
-                r.command = reg.command;
-                r.type = reg.type;
-                matches.set(reg, r);
-              }
-              else {
-                regexps.delete(m);
-              }
-            }
-          }
-          // find the first occurrence
-          let first; // nearest match
-          for (const [reg, m] of matches) {
-            if (!first || m.index < first.m.index) {
-              first = {m, reg};
-            }
-          }
-          if (first) {
-            matches.delete(first.reg);
-            return first.m;
-          }
-        }
+        exec: mergeMatchers(matchers)
       };
 
       const auto = request.prefs['auto-refresh'] === true;
