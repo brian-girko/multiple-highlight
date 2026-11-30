@@ -168,8 +168,52 @@
     range.setEnd(to[0], to[1]);
     return range;
   };
+  /* literal matcher: a case-insensitive scan over a lowercased snapshot
+     of the parsed content; no escaping, no regexp engine. Regexp is
+     only used as a fallback when lowercasing shifts offsets (U+0130
+     expands to two code units, and it is the only such code point) */
+  const literal = needle => {
+    const lower = needle.toLowerCase();
+    const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    let at = 0; // scan position within the lowercased snapshot
+    let re = null; // lazy fallback regexp
+
+    return {
+      type: null,
+      reset() {
+        at = 0;
+        re = null;
+      },
+      exec(parsed, content) {
+        if (lower.length === 0) {
+          return null;
+        }
+        // memoize the lowercased snapshot on the per-document cache
+        if (content.lower === undefined) {
+          const snapshot = parsed.toLowerCase();
+          // a match position in the snapshot must map back onto the
+          // parsed content; keep it only when lowercasing is
+          // length-preserving, else defer to the regexp engine
+          content.lower = snapshot.length === parsed.length ? snapshot : null;
+        }
+        const snapshot = content.lower;
+        if (snapshot === null) {
+          re = re || new RegExp(escaped, 'ig');
+          return re.exec(parsed);
+        }
+        const i = snapshot.indexOf(lower, at);
+        if (i === -1) {
+          return null;
+        }
+        at = i + lower.length;
+        const m = [parsed.slice(i, at)];
+        m.index = i;
+        return m;
+      }
+    };
+  };
   /* search */
-  const search = function* (regex, {content, index, validate = () => true}) {
+  const search = function* (matcher, {content, index, validate = () => true}) {
     // last entry whose offset is below (or equal to) the given position;
     // entry offsets are strictly increasing
     const bsearch = (position, strict) => {
@@ -191,7 +235,7 @@
     };
 
     for (;;) {
-      const match = regex.exec(content.parsed);
+      const match = matcher.exec(content.parsed, content);
       // is the match valid
       if (match) {
         if (validate(match) !== true) {
@@ -225,6 +269,7 @@
   self.buildIndex = buildIndex;
   self.range = range;
   self.search = search;
+  self.literal = literal;
 }
 
 // eslint-disable-next-line semi

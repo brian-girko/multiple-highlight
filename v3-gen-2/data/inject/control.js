@@ -1,4 +1,4 @@
-/* global Highlight, buildIndex, search, range */
+/* global Highlight, buildIndex, search, range, literal */
 
 {
   self.gyhJud = self.gyhJud || {
@@ -69,7 +69,7 @@
   const getContent = doc => {
     let cache = caches.get(doc);
     if (!cache) {
-      cache = {parsed: '', raw: '', index: [], dirty: true, observer: null};
+      cache = {parsed: '', raw: '', index: [], lower: undefined, dirty: true, observer: null};
       caches.set(doc, cache);
     }
     if (cache.dirty) {
@@ -77,6 +77,9 @@
       cache.observer = null;
       cache.parsed = doc.body.innerText;
       cache.raw = doc.body.textContent;
+      // the literal matcher derives its lowercased snapshot from the
+      // parsed content; invalidate it whenever the content is rebuilt
+      cache.lower = undefined;
       // the node <-> parsed-offset mapping does not depend on the query;
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
@@ -194,61 +197,84 @@
 
         const matches = new Map();
 
+        // generate matchers once per search; they do not depend on the
+        // document. keywords with the r command are real regexps,
+        // everything else is a literal case-insensitive scan
+        const matchers = [];
+        try {
+          for (const m of matrix(keywords)) {
+            if (m.command.includes('r')) {
+              const regexp = new RegExp(m.pk, 'ig');
+              matchers.push({
+                type: m.type,
+                exec(parsed) {
+                  return regexp.exec(parsed);
+                },
+                reset() {
+                  regexp.lastIndex = 0;
+                }
+              });
+            }
+            else {
+              const matcher = literal(m.pk);
+              matcher.type = m.type;
+              matchers.push(matcher);
+            }
+          }
+        }
+        catch (e) {
+          port.postMessage({
+            method: 'clean',
+            clean: e.message
+          });
+          return;
+        }
+        // convert multiple matchers to a single one; the per-document
+        // map is assigned in the loop below
+        let regexps = null;
+        const merged = {
+          exec(parsed, content) {
+            // update all matchers
+            for (const [m, reg] of regexps) {
+              if (matches.has(reg) === false) {
+                const r = reg.exec(parsed, content);
+                if (r) {
+                  r.type = reg.type;
+                  matches.set(reg, r);
+                }
+                else {
+                  regexps.delete(m);
+                }
+              }
+            }
+            // find the first occurrence
+            let first; // nearest match
+            for (const [reg, m] of matches) {
+              if (!first || m.index < first.m.index) {
+                first = {m, reg};
+              }
+            }
+            if (first) {
+              matches.delete(first.reg);
+              return first.m;
+            }
+          }
+        };
+
         /* highlight */
         for (const doc of docs) {
-          // generate regexps for each document
-          const regexps = new Map();
-          try {
-            for (const m of matrix(keywords)) {
-              // remove special chars for normal search
-              if (m.command.includes('r') === false) {
-                m.pk = m.pk.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-              }
-              const regexp = new RegExp(m.pk, 'ig');
-              regexp.type = m.type;
-              regexps.set(m, regexp);
-            }
+          // matchers are shared across documents; reset their scan
+          // positions and re-register the exhausted ones
+          regexps = new Map();
+          for (const reg of matchers) {
+            reg.reset();
+            regexps.set(reg, reg);
           }
-          catch (e) {
-            port.postMessage({
-              method: 'clean',
-              clean: e.message
-            });
-            return;
-          }
-          // convert multiple regexps to a single one
-          const regep = {
-            exec(content) {
-              // update all regexp
-              for (const [m, reg] of regexps) {
-                if (matches.has(reg) === false) {
-                  const r = reg.exec(content);
-                  if (r) {
-                    r.type = reg.type;
-                    matches.set(reg, r);
-                  }
-                  else {
-                    regexps.delete(m);
-                  }
-                }
-              }
-              // find the first occurrence
-              let first; // nearest match
-              for (const [reg, m] of matches) {
-                if (!first || m.index < first.m.index) {
-                  first = {m, reg};
-                }
-              }
-              if (first) {
-                matches.delete(first.reg);
-                return first.m;
-              }
-            }
-          };
+          matches.clear();
 
           const content = getContent(doc);
 
-          const f = search(regep, {
+          const f = search(merged, {
             content,
             index: content.index,
             validate(m) {
