@@ -1,12 +1,19 @@
 {
   /* index */
+  // exact /\s/ set (white space + line terminators) as code-point checks;
+  // must stay in sync with the regex definition of \s
+  const isSpace = code => code === 0x20 || (code >= 0x09 && code <= 0x0D) ||
+    code === 0xA0 || code === 0x1680 || (code >= 0x2000 && code <= 0x200A) ||
+    code === 0x2028 || code === 0x2029 || code === 0x202F || code === 0x205F ||
+    code === 0x3000 || code === 0xFEFF;
+
   const compare = (nodeValue, content, index) => {
     // no content node
     if (nodeValue.trim() === '') {
       return [null, index];
     }
     // exactly matched node
-    if (/\s/.test(nodeValue[0]) === false) {
+    if (isSpace(nodeValue.charCodeAt(0)) === false) {
       if (nodeValue.toLowerCase() === content.slice(index + 1, index + nodeValue.length + 1).toLowerCase()) {
         return [index + 1, index + nodeValue.length + 1];
       }
@@ -23,9 +30,34 @@
         continue;
       }
 
-      const char = String.fromCodePoint(content.codePointAt(index));
+      // fast path: both units are plain ASCII, so arithmetic folding is
+      // exactly toLowerCase; non-ASCII signature units must take the slow
+      // path (e.g. KELVIN SIGN \u212A lowercases to 'k')
+      if (code < 0x80 && signature.charCodeAt(i) < 0x80) {
+        if (isSpace(code)) {
+          continue;
+        }
+        s = s ?? index;
+        let c = code;
+        if (code >= 0x41 && code <= 0x5A) {
+          c += 0x20; // A-Z -> a-z
+        }
+        let d = signature.charCodeAt(i);
+        if (d >= 0x41 && d <= 0x5A) {
+          d += 0x20; // A-Z -> a-z
+        }
+        // an ASCII character cannot be a math italic letter
+        if (c !== d) {
+          throw Error('MISMATCHED_3');
+        }
+        i += 1;
+        continue;
+      }
 
-      if (/\s/.test(char)) {
+      const point = content.codePointAt(index);
+      const char = String.fromCodePoint(point);
+
+      if (isSpace(point)) {
         continue;
       }
       s = s ?? index;
@@ -65,9 +97,9 @@
     let node;
     while ((node = walker.nextNode())) {
       const value = node.nodeValue;
-      const rawOffset = content.raw.indexOf(value, rawIndex);
-
-      if (rawOffset === rawIndex) {
+      // verify the node sits at the current raw position; unlike indexOf
+      // this never scans forward through the raw content on mismatch
+      if (content.raw.startsWith(value, rawIndex)) {
         rawIndex += value.length;
 
         try {
