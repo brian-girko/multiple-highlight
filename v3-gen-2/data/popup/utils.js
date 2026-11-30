@@ -9,6 +9,7 @@ const utils = {
     },
     'persistent': false,
     'auto-refresh': false,
+    'native-selection': true,
     'clean-on-esc': true,
     'close-on-esc': true,
     'datalist-enabled': true,
@@ -100,10 +101,24 @@ const utils = {
         color: ${colors.j[0]};
         background-color: ${colors.j[1]};
       }`;
-    // the dedicated active-mark rule is skipped when the user opts out
-    // (no-active-rule); the type-_ registry stays registered, an
-    // unstyled custom highlight paints nothing per the highlight spec
-    if (utils.prefs['no-active-rule'] !== true) {
+    // the active mark is styled either through the real document
+    // selection (native-selection; the fastest navigation path since a
+    // selection move needs no highlight registry change) or through the
+    // dedicated type-_ registry. no-active-rule skips the default rule
+    // in both modes so custom CSS can style ::selection or
+    // ::highlight(type-_) instead; an unstyled native selection still
+    // paints with the default selection appearance, unlike an unstyled
+    // custom highlight which paints nothing per the highlight spec
+    if (utils.prefs['native-selection'] === true) {
+      if (utils.prefs['no-active-rule'] !== true) {
+        code += `
+      ::selection {
+        color: ${colors._[0]};
+        background-color: ${colors._[1]};
+      }`;
+      }
+    }
+    else if (utils.prefs['no-active-rule'] !== true) {
       code += `
       ::highlight(type-_) {
         color: ${colors._[0]};

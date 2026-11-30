@@ -170,6 +170,7 @@ chrome.storage.local.get(prefs).then(async ps => {
           prefs: {
             'min-length': prefs['min-length'],
             'auto-refresh': prefs['auto-refresh'],
+            'native-selection': prefs['native-selection'],
             'scroll-into-view': prefs['scroll-into-view']
           },
           origin: 'popup'
@@ -208,6 +209,7 @@ chrome.storage.local.get(prefs).then(async ps => {
       prefs: {
         'min-length': prefs['min-length'],
         'auto-refresh': prefs['auto-refresh'],
+        'native-selection': prefs['native-selection'],
         'scroll-into-view': prefs['scroll-into-view']
       }
     }));
@@ -220,6 +222,7 @@ chrome.storage.local.get(prefs).then(async ps => {
         prefs: {
           'min-length': prefs['min-length'],
           'auto-refresh': prefs['auto-refresh'],
+          'native-selection': prefs['native-selection'],
           'scroll-into-view': prefs['scroll-into-view']
         }
       });
@@ -233,6 +236,7 @@ chrome.storage.local.get(prefs).then(async ps => {
         prefs: {
           'min-length': prefs['min-length'],
           'auto-refresh': prefs['auto-refresh'],
+          'native-selection': prefs['native-selection'],
           'scroll-into-view': prefs['scroll-into-view']
         }
       });

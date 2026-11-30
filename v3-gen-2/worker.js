@@ -69,6 +69,7 @@ chrome.commands.onCommand.addListener(async command => {
           prefs: v.prefs || {
             'min-length': prefs['min-length'],
             'auto-refresh': prefs['auto-refresh'],
+            'native-selection': prefs['native-selection'],
             'scroll-into-view': prefs['scroll-into-view']
           },
           origin: 'background'

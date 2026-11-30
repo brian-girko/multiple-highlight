@@ -550,25 +550,6 @@
 
     const docs = collectDocs();
     const scope = new Map();
-    for (const doc of docs) {
-      scope.set(doc, makeScope(doc));
-    }
-
-    /* registry accessor: the Highlight object of one style is created
-       on the document the first time that style is used. the type
-       registries are keyed by their bare letter but named 'type-x' in
-       the CSS registry; fg/deco keys carry their full name */
-    const registry = (doc, key) => {
-      const highlights = scope.get(doc).highlights;
-      let highlight = highlights.get(key);
-      if (highlight === undefined) {
-        highlight = new Highlight();
-        doc.defaultView.CSS.highlights.set(
-          key.length === 1 ? 'type-' + key : key, highlight);
-        highlights.set(key, highlight);
-      }
-      return highlight;
-    };
 
     /* matches of the last search, grouped per document (in docs order)
        so that a single document can be re-highlighted on DOM mutation
@@ -594,10 +575,417 @@
     // per-document debounce timers of the auto-refresh
     const timers = new Map(); // doc -> timeout id
 
-    const clearSelections = () => {
-      for (const doc of docs) {
-        scope.get(doc).selection.clear();
+    /* ------------------------------------------------------------------
+       viewport-windowed registration.
+       the engine's highlight invalidation costs O(registered ranges) on
+       every registry change (all highlight markers are rebuilt and every
+       highlighted node repainted), so with a five-figure match count
+       even the one-range activation of a navigation re-pays the whole
+       document — navigating felt as slow as the initial search. only a
+       bounded window of matches around the viewport is kept registered;
+       the descriptor lists above stay complete, so matching, the flat
+       numbering and the active-match identity are untouched.
+
+       the window is coverage-driven and two-tier: navigation keeps it
+       tight (the viewport plus a slack margin — the active match is
+       always inside it), while scrolling stretches it by a lookahead
+       band so highlights are ready ahead of the viewport; once the
+       scrolling settles the window tightens again, so a navigation is
+       never left paying for scroll-ahead coverage */
+    const WIN_CHUNK = 256; // matches added or removed per window step
+    const WIN_MAX = 4096; // hard cap on the registered window
+    const WIN_LOOKAHEAD = 0.5; // viewports of scroll-ahead while scrolling
+    const WIN_MARGIN = 0.25; // viewports of slack around the viewport
+    const WIN_FULL = 512; // matches up to which the document is always
+      // registered in full (windowing below this only adds churn)
+    const WIN_IDLE = 250; // ms of scroll silence before tightening again
+    const wins = new Map(); // doc -> {from, to} of the registered window
+    const rafs = new Map(); // doc -> pending window-refresh rAF id
+    const idles = new Map(); // doc -> scroll-idle tightening timer id
+    const wires = new Map(); // doc -> {doc, view, handler} scroll wiring
+
+    // the registry name of a style key; type keys are their bare letter
+    // but are named 'type-x' in the CSS registry, fg/deco keys carry
+    // their full name
+    const hname = key => key.length === 1 ? 'type-' + key : key;
+
+    /* the only writer of a document's style registries: the window's
+       descriptors are grouped by style and registered in one wholesale
+       step per style — a fresh Highlight object replaces the registered
+       one through CSS.highlights.set, and the styles the window no
+       longer uses are dropped. with the window bounded this is
+       O(WIN_MAX) for the engine instead of the previous clear + one
+       add() call per match over the whole result set */
+    const paintDoc = (doc, from, to) => {
+      const list = docRanges.get(doc) || [];
+      const item = scope.get(doc);
+      if (item === undefined) {
+        return; // evicted while a refresh was pending
       }
+      from = Math.max(0, Math.min(from, list.length));
+      to = Math.max(from, Math.min(to, list.length));
+      wins.set(doc, {from, to});
+      const groups = new Map(); // style key -> [range, ...]
+      for (let i = from; i < to; i += 1) {
+        const {r, ch, u, b} = list[i];
+        const group = groups.get(ch);
+        if (group) {
+          group.push(r);
+        }
+        else {
+          groups.set(ch, [r]);
+        }
+        // gen-1 semantics: u/b keywords carry a decoration registry of
+        // their own on top of the (possibly background-less) style
+        for (const [key, on] of [['deco-u', u], ['deco-b', b]]) {
+          if (on === false) {
+            continue;
+          }
+          const deco = groups.get(key);
+          if (deco) {
+            deco.push(r);
+          }
+          else {
+            groups.set(key, [r]);
+          }
+        }
+      }
+      const highlights = item.highlights;
+      // a style the window no longer uses paints nothing once its
+      // registry entry is gone
+      for (const key of highlights.keys()) {
+        if (groups.has(key) === false) {
+          highlights.delete(key);
+          doc.defaultView.CSS.highlights.delete(hname(key));
+        }
+      }
+      for (const [key, ranges] of groups) {
+        const highlight = new Highlight(...ranges);
+        doc.defaultView.CSS.highlights.set(hname(key), highlight);
+        highlights.set(key, highlight);
+      }
+    };
+
+    /* first descriptor that reaches the viewport; the rect tops are
+       monotonic in the flat order (matches follow the document order),
+       so the probe is a plain binary search */
+    const viewportIndex = (list, vh) => {
+      let lo = 0;
+      let hi = list.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid].r.getBoundingClientRect().bottom < 0) {
+          lo = mid + 1;
+        }
+        else {
+          hi = mid;
+        }
+      }
+      return lo;
+    };
+
+    /* grow [from, to) until its edges cover the required band; chunked
+       rect probes walk the flat order, which is spatially monotonic */
+    const expand = (list, from, to, topEdge, bottomEdge) => {
+      if (from > 0) {
+        let first = list[from].r.getBoundingClientRect();
+        while (from > 0 && first.top > topEdge) {
+          from = Math.max(0, from - WIN_CHUNK);
+          first = list[from].r.getBoundingClientRect();
+        }
+      }
+      if (to < list.length) {
+        let last = list[to - 1].r.getBoundingClientRect();
+        while (to < list.length && last.bottom < bottomEdge) {
+          to = Math.min(list.length, to + WIN_CHUNK);
+          last = list[to - 1].r.getBoundingClientRect();
+        }
+      }
+      return [from, to];
+    };
+
+    /* the exact band boundaries; the flat order is spatially monotonic
+       (tops and bottoms increase with the index), so band membership is
+       a monotone predicate and the edge is a plain binary search. used
+       where the window must be tight (navigation, idle tightening);
+       the scroll path keeps chunk steps to bound its churn */
+    const bandStart = (list, at, topEdge) => {
+      let lo = 0;
+      let hi = at;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid].r.getBoundingClientRect().bottom < topEdge) {
+          lo = mid + 1;
+        }
+        else {
+          hi = mid;
+        }
+      }
+      return lo;
+    };
+
+    const bandEnd = (list, at, bottomEdge) => {
+      let lo = at;
+      let hi = list.length - 1;
+      while (lo < hi) {
+        const mid = (lo + hi + 1) >> 1;
+        if (list[mid].r.getBoundingClientRect().top <= bottomEdge) {
+          lo = mid;
+        }
+        else {
+          hi = mid - 1;
+        }
+      }
+      return lo;
+    };
+
+    /* the active match must be painted even when it sits outside the
+       registered window, and the window must cover the viewport the
+       scroll of this navigation just produced. the tight band is
+       re-derived on every navigation (not just when the match falls
+       outside the current window): the registered count — and with it
+       the engine cost of the selection change every navigation pays —
+       stays constant instead of growing with the scroll history */
+    const ensureWindow = (doc, local) => {
+      const list = docRanges.get(doc) || [];
+      if (list.length === 0) {
+        return;
+      }
+      if (list.length <= WIN_FULL) {
+        const win = wins.get(doc);
+        if (!win || win.from !== 0 || win.to !== list.length) {
+          paintDoc(doc, 0, list.length);
+        }
+        return;
+      }
+      const view = doc.defaultView;
+      if (!view) {
+        const win = wins.get(doc);
+        if (!win || local < win.from || local >= win.to) {
+          paintDoc(doc, local - WIN_CHUNK, local + WIN_CHUNK);
+        }
+        return;
+      }
+      const vh = view.innerHeight || 1;
+      const m = WIN_MARGIN * vh;
+      const from = bandStart(list, local, -m);
+      const to = bandEnd(list, local, vh + m) + 1;
+      const win = wins.get(doc);
+      if (!win || win.from !== from || win.to !== to) {
+        paintDoc(doc, from, to);
+      }
+    };
+
+    /* fit the window tightly around the current viewport of one
+       document; used at commit and once the scrolling settles (idle) */
+    const fitWindow = doc => {
+      const list = docRanges.get(doc) || [];
+      const view = doc.defaultView;
+      if (list.length === 0 || !view) {
+        return;
+      }
+      if (list.length <= WIN_FULL) {
+        const win = wins.get(doc);
+        if (!win || win.from !== 0 || win.to !== list.length) {
+          paintDoc(doc, 0, list.length);
+        }
+        return;
+      }
+      const vh = view.innerHeight || 1;
+      const m = WIN_MARGIN * vh;
+      const mid = Math.min(viewportIndex(list, vh), list.length - 1);
+      const from = bandStart(list, mid, -m);
+      const to = bandEnd(list, mid, vh + m) + 1;
+      const win = wins.get(doc);
+      if (!win || win.from !== from || win.to !== to) {
+        paintDoc(doc, from, to);
+      }
+    };
+
+    /* keep the window covering the viewport plus a lookahead band on
+       both sides while the user scrolls. the edge ranges of the current
+       window are probed once per chunk step; a scroll that left the
+       window behind entirely (scroll bar drag, anchor jump,
+       find-in-page) reseeds on the viewport instead of walking chunk by
+       chunk, and the chunks the viewport left behind on the far side
+       are dropped, so the window slides with a bounded size */
+    const refreshWindow = doc => {
+      rafs.delete(doc);
+      if (alive === false) {
+        return;
+      }
+      const list = docRanges.get(doc) || [];
+      const win = wins.get(doc);
+      // a rebuild replaced the list under the window; repainting it is
+      // owned by the rebuild path
+      if (list.length === 0 || !win || win.to <= win.from ||
+          win.from >= list.length || win.to > list.length) {
+        return;
+      }
+      const view = doc.defaultView;
+      if (!view) {
+        return;
+      }
+      if (list.length <= WIN_FULL) {
+        if (win.from !== 0 || win.to !== list.length) {
+          paintDoc(doc, 0, list.length);
+        }
+        return;
+      }
+      const vh = view.innerHeight || 1;
+      const band = WIN_LOOKAHEAD * vh;
+      const mid = Math.min(viewportIndex(list, vh), list.length - 1);
+      const first = list[win.from].r.getBoundingClientRect();
+      const last = list[win.to - 1].r.getBoundingClientRect();
+      const seed = first.top > vh || last.bottom < 0 ?
+        [mid, mid + 1] : [win.from, win.to];
+      let [from, to] = expand(list, seed[0], seed[1], -band, vh + band);
+      // each removal keeps the lookahead coverage intact (the new edge
+      // is verified before the chunk is dropped), so grow and shrink
+      // cannot thrash each other
+      while (from + WIN_CHUNK < to &&
+          list[from + WIN_CHUNK].r.getBoundingClientRect().top <= -band) {
+        from += WIN_CHUNK;
+      }
+      while (to - WIN_CHUNK > from &&
+          list[to - WIN_CHUNK - 1].r.getBoundingClientRect().bottom >=
+            vh + band) {
+        to -= WIN_CHUNK;
+      }
+      // the cap keeps a hyperdense document from inflating the window
+      // (and with it the cost of every registry change) without bound;
+      // the side farther from the viewport is the one that yields
+      if (to - from > WIN_MAX) {
+        if (mid - from > to - mid) {
+          from = Math.max(0, to - WIN_MAX);
+        }
+        else {
+          to = Math.min(list.length, from + WIN_MAX);
+        }
+      }
+      if (from !== win.from || to !== win.to) {
+        paintDoc(doc, from, to);
+      }
+    };
+
+    /* one window refresh per frame per document; scroll events fire in
+       bursts and the refresh reads layout once per chunk step */
+    const scheduleWindow = doc => {
+      if (rafs.has(doc) || alive === false) {
+        return;
+      }
+      const view = doc.defaultView;
+      if (!view) {
+        return;
+      }
+      rafs.set(doc, view.requestAnimationFrame(() => refreshWindow(doc)));
+    };
+
+    /* the window follows the viewport of every document (the top
+       document and each same-origin frame). capture reaches the scroll
+       events of any scrolling element inside the document, and the
+       listeners are passive: the refresh only re-registers ranges */
+    const wireDoc = doc => {
+      const view = doc.defaultView;
+      const handler = () => {
+        scheduleWindow(doc);
+        // scroll churn stretches the window to the lookahead band; once
+        // the scrolling settles, tighten it back so the next navigation
+        // does not pay for scroll-ahead coverage
+        const idle = idles.get(doc);
+        if (idle !== undefined) {
+          clearTimeout(idle);
+        }
+        idles.set(doc, setTimeout(() => {
+          idles.delete(doc);
+          if (alive) {
+            fitWindow(doc);
+          }
+        }, WIN_IDLE));
+      };
+      doc.addEventListener('scroll', handler, {capture: true, passive: true});
+      view.addEventListener('resize', handler, {passive: true});
+      wires.set(doc, {doc, view, handler});
+    };
+
+    const unwireDoc = doc => {
+      const wire = wires.get(doc);
+      if (wire) {
+        wire.doc.removeEventListener('scroll', wire.handler, {capture: true});
+        wire.view.removeEventListener('resize', wire.handler);
+        wires.delete(doc);
+      }
+      const idle = idles.get(doc);
+      if (idle !== undefined) {
+        clearTimeout(idle);
+        idles.delete(doc);
+      }
+      const id = rafs.get(doc);
+      if (id !== undefined) {
+        (wire ? wire.view : doc.defaultView)?.cancelAnimationFrame(id);
+        rafs.delete(doc);
+      }
+      wins.delete(doc);
+    };
+
+    /* drop every registered range of one document (an invalid query);
+       a deleted registry name paints nothing */
+    const clearDoc = doc => {
+      const item = scope.get(doc);
+      if (item) {
+        for (const key of item.highlights.keys()) {
+          doc.defaultView.CSS.highlights.delete(hname(key));
+        }
+        item.highlights.clear();
+        item.selection.clear();
+      }
+      wins.delete(doc);
+    };
+
+    for (const doc of docs) {
+      scope.set(doc, makeScope(doc));
+      wireDoc(doc);
+    }
+
+    /* the active match is styled in exactly one document: either
+       through the real document selection (native mode — moving a
+       selection is a single-range repaint for the engine with no
+       highlight registry change, which keeps the per-navigation cost
+       independent of the registered match count) or through the
+       dedicated type-_ registry (fallback). the real selection lives
+       per window; when the active match moves to another document, the
+       previous window's selection is removed */
+    let activeDoc = null;
+    let activeNative = false;
+    const clearSelections = () => {
+      if (activeDoc !== null) {
+        if (activeNative) {
+          activeDoc.defaultView?.getSelection()?.removeAllRanges();
+        }
+        else {
+          scope.get(activeDoc)?.selection.clear();
+        }
+        activeDoc = null;
+        activeNative = false;
+      }
+    };
+
+    /* style the active match of one document through the mode the
+       search request carries */
+    const markActive = (located, prefs) => {
+      const native = prefs?.['native-selection'] === true;
+      clearSelections();
+      if (native) {
+        const view = located.doc.defaultView;
+        const {r} = located.item;
+        view.getSelection().setBaseAndExtent(r.startContainer,
+          r.startOffset, r.endContainer, r.endOffset);
+      }
+      else {
+        scope.get(located.doc).selection.add(located.item.r);
+      }
+      activeDoc = located.doc;
+      activeNative = native;
     };
 
     const disconnect = () => {
@@ -612,6 +1000,10 @@
         clearTimeout(id);
       }
       timers.clear();
+      // stop the viewport wiring and the pending window refreshes
+      for (const doc of docs) {
+        unwireDoc(doc);
+      }
       // stop the per-document observers; the port is gone
       for (const doc of docs) {
         caches.get(doc)?.observer?.disconnect();
@@ -628,9 +1020,16 @@
         delete self.gyhJud.last;
         self.gyhJud.total = 0;
       }
+      // drop the active-match styling of the live documents; the
+      // native selection of the active document goes with it
       for (const doc of docs) {
         scope.get(doc).selection.clear();
+        if (doc === activeDoc && activeNative) {
+          doc.defaultView?.getSelection()?.removeAllRanges();
+        }
       }
+      activeDoc = null;
+      activeNative = false;
       document.removeEventListener('visibilitychange', onVisibility);
       chrome.runtime.onConnect.removeListener(connect);
     };
@@ -795,7 +1194,7 @@
     };
 
     /* compute the matches of one document; pure: no registry is
-       touched here, the result is committed later by commitDoc.
+       touched here, the result is painted later by paintDoc.
        returns {list, texts} (the descriptors in flat order plus the
        text index), or null when a newer search (or a disconnect)
        invalidated the token and this scan is abandoned. sig is the
@@ -920,30 +1319,8 @@
       return result;
     };
 
-    /* the only writer of a document's registries; replacing the old
-       list in one step keeps the previous highlights visible until
-       the new result is ready (no blank/flicker period). clearing the
-       lazily created registries of the previous commit covers styles
-       the new list no longer uses. follow-up optimization (profile
-       first): group the ranges by registry and initialize each one in
-       chunks / wholesale through new Highlight(...) instead of one
-       add() call per range */
-    const commitDoc = (doc, list) => {
-      const highlights = scope.get(doc).highlights;
-      for (const highlight of highlights.values()) {
-        highlight.clear();
-      }
-      scope.get(doc).selection.clear();
-      for (const {r, ch, u, b} of list) {
-        registry(doc, ch).add(r);
-        if (u) {
-          registry(doc, 'deco-u').add(r);
-        }
-        if (b) {
-          registry(doc, 'deco-b').add(r);
-        }
-      }
-    };
+    /* registry writes go through paintDoc / ensureWindow / clearDoc
+       (viewport-windowed registration, see the windowed section above) */
 
     /* prefix offsets and the flat match count; O(docs), no per-match
        work. called after any per-document list changed */
@@ -979,6 +1356,11 @@
             timers.delete(doc);
           }
           caches.get(doc)?.observer?.disconnect();
+          unwireDoc(doc);
+          if (activeDoc === doc) {
+            activeDoc = null;
+            activeNative = false;
+          }
           scope.delete(doc);
           docRanges.delete(doc);
           docTexts.delete(doc);
@@ -989,6 +1371,7 @@
         if (scope.has(doc) === false) {
           changed = true;
           scope.set(doc, makeScope(doc));
+          wireDoc(doc);
         }
       }
       if (changed) {
@@ -1009,7 +1392,8 @@
         const list = docRanges.get(doc) || [];
         const start = docStart.get(doc) || 0;
         if (index < start + list.length) {
-          return {doc, docIndex: i, item: list[index - start]};
+          return {doc, docIndex: i, local: index - start,
+            item: list[index - start]};
         }
       }
       return null;
@@ -1048,14 +1432,17 @@
           self.gyhJud.offset = 0;
           located = locate(0);
         }
-        // activate
+        // activate; the active match must stay registered even when it
+        // sits outside the viewport window
         remember(located.item);
-        clearSelections();
-        scope.get(located.doc).selection.add(located.item.r);
-        // navigate
+        // geometry first: the rect read of the scroll check must not
+        // run against the freshly invalidated highlight state, and the
+        // post-scroll viewport is what ensureWindow has to cover
         if (scroll) {
           scrollRangeIntoViewIfNeeded(located.item.r, prefs);
         }
+        ensureWindow(located.doc, located.local);
+        markActive(located, prefs);
       }
       else {
         self.gyhJud.offset = 0;
@@ -1100,8 +1487,8 @@
       self.gyhJud.offset = target;
       const located = locate(target);
       remember(located.item);
-      clearSelections();
-      scope.get(located.doc).selection.add(located.item.r);
+      ensureWindow(located.doc, located.local);
+      markActive(located, last?.request?.prefs);
     };
 
     /* re-highlight a single document after its content changed */
@@ -1137,6 +1524,10 @@
       }
       docRanges.set(doc, out.list);
       docTexts.set(doc, out.texts);
+      // refit the window on the new ranges; the registered ones point
+      // into replaced nodes. when this document holds the active match,
+      // refreshActivate re-centers the window on it below
+      fitWindow(doc);
       recalculate();
       refreshActivate(doc);
       postStat();
@@ -1209,7 +1600,7 @@
         if (matchers.length === 0 && warns.length) {
           // an invalid query removes the previous result right away
           for (const doc of docs) {
-            commitDoc(doc, []);
+            clearDoc(doc);
           }
           docRanges.clear();
           docTexts.clear();
@@ -1260,8 +1651,10 @@
           }
         }
 
-        /* single commit: clear once, register the new ranges, swap the
-           flat numbering and activate in one synchronous step */
+        /* single commit: swap the flat numbering, fit the initial window
+           of every document around its viewport and activate in one
+           synchronous step; activate() re-centers the window of the
+           active match's document on it */
         docRanges.clear();
         docTexts.clear();
         docStart.clear();
@@ -1269,7 +1662,7 @@
           const {list, texts} = lists.get(doc);
           docRanges.set(doc, list);
           docTexts.set(doc, texts);
-          commitDoc(doc, list);
+          fitWindow(doc);
         }
         recalculate();
 
@@ -1361,6 +1754,9 @@
               if (out) {
                 docRanges.set(doc, out.list);
                 docTexts.set(doc, out.texts);
+                // the registered ranges point into replaced nodes;
+                // refit the window over the new list
+                fitWindow(doc);
               }
             }
           }
