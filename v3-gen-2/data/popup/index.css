@@ -69,5 +69,9 @@ input[type=button]:not(:disabled):hover {
   cursor: pointer;
 }
 #stat {
-
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+#stat[data-clean="false"] {
+  color: #ec3a3a;
 }

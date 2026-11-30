@@ -84,6 +84,7 @@ chrome.storage.local.get(prefs).then(async ps => {
 
     const updateStat = request => {
       stat.total = 'total' in request ? request.total : stat.total;
+      stat.dataset.clean = true;
       if (stat.total) {
         stat.textContent = ((request.offset || 0) + 1) + ' of ' + stat.total;
       }
@@ -117,6 +118,11 @@ chrome.storage.local.get(prefs).then(async ps => {
       else if (request.method === 'clean') {
         search.dataset.clean = request.clean === '';
         search.title = request.clean;
+        // surface the error in the stat line; the full message stays in the tooltip
+        stat.total = 0;
+        stat.dataset.clean = request.clean !== '';
+        stat.textContent = request.clean || '0/0';
+        backward.disabled = forward.disabled = true;
       }
     });
     if (prefs.persistent) {

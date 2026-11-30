@@ -89,20 +89,27 @@
     return cache;
   };
 
+  /* a keyword is either "value" or "command:value"; the command and the
+     value are extracted once so parse() and matrix() cannot disagree,
+     and both are always strings even for degenerate keywords like "r:" */
+  const extract = keyword => {
+    const index = keyword.indexOf(':');
+    if (index === -1) {
+      return {command: '', value: keyword};
+    }
+    return {
+      command: keyword.slice(0, index).toLowerCase(),
+      value: keyword.slice(index + 1)
+    };
+  };
+
   const parse = request => {
     const {query, separator, prefs} = request;
     const keywords = new Set();
 
     const add = keyword => {
-      if (keyword.indexOf(':') === -1) {
-        if (keyword.length >= prefs['min-length']) {
-          keywords.add(keyword);
-        }
-      }
-      else {
-        if (keyword.split(':')[1].length >= prefs['min-length']) {
-          keywords.add(keyword);
-        }
+      if (extract(keyword).value.length >= prefs['min-length']) {
+        keywords.add(keyword);
       }
     };
 
@@ -121,11 +128,10 @@
     const matrix = new Set();
     let n = 0;
     for (const keyword of keywords) {
-      const command = keyword.indexOf(':') === -1 ? '' : keyword.split(':')[0].toLowerCase();
-      const pk = command ? keyword.substr(command.length + 1) : keyword;
+      const {command, value} = extract(keyword);
 
       const type = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'][n % 10];
-      matrix.add({command, pk, type});
+      matrix.add({command, pk: value, type});
 
       n += 1;
     }
