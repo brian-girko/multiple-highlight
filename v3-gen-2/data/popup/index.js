@@ -82,6 +82,13 @@ chrome.storage.local.get(prefs).then(async ps => {
     // only inject once
     await utils.inject(tab.id);
 
+    // invalid-keyword feedback of the last search; navigation replies
+    // carry none and keep displaying the last warnings
+    const warns = {
+      text: '',
+      count: 0
+    };
+
     const updateStat = request => {
       stat.total = 'total' in request ? request.total : stat.total;
       stat.dataset.clean = true;
@@ -113,16 +120,29 @@ chrome.storage.local.get(prefs).then(async ps => {
     port.onMessage.addListener(request => {
       if (request.method === 'stat') {
         search.dataset.clean = true;
+        if ('warn' in request) {
+          warns.text = request.warn;
+          warns.count = request.warnCount || 0;
+        }
         updateStat(request);
+        if (warns.count) {
+          stat.textContent += ' · ' + warns.count + ' ignored';
+          search.title = 'Ignored: ' + warns.text;
+        }
+        else {
+          search.title = '';
+        }
       }
       else if (request.method === 'clean') {
         search.dataset.clean = request.clean === '';
         search.title = request.clean;
         // surface the error in the stat line; the full message stays in the tooltip
         stat.total = 0;
-        stat.dataset.clean = request.clean !== '';
+        stat.dataset.clean = request.clean === '';
         stat.textContent = request.clean || '0/0';
         backward.disabled = forward.disabled = true;
+        warns.text = '';
+        warns.count = 0;
       }
     });
     if (prefs.persistent) {

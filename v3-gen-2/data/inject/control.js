@@ -106,10 +106,14 @@
   const parse = request => {
     const {query, separator, prefs} = request;
     const keywords = new Set();
+    const ignored = new Set();
 
     const add = keyword => {
       if (extract(keyword).value.length >= prefs['min-length']) {
         keywords.add(keyword);
+      }
+      else if (keyword.trim()) { // empty split artifacts (e.g. "foo  bar") stay silent
+        ignored.add(keyword);
       }
     };
 
@@ -122,7 +126,7 @@
       }
     }
 
-    return keywords;
+    return {keywords, ignored};
   };
   const matrix = keywords => {
     const matrix = new Set();
@@ -131,13 +135,18 @@
       const {command, value} = extract(keyword);
 
       const type = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'][n % 10];
-      matrix.add({command, pk: value, type});
+      matrix.add({command, pk: value, type, keyword});
 
       n += 1;
     }
 
     return matrix;
   };
+
+  // compose the warning list for the popup; cap the listed keywords so
+  // a huge query cannot blow up the message
+  const joinWarns = warns => warns.slice(0, 8).join(', ') +
+    (warns.length > 8 ? ', +' + (warns.length - 8) + ' more' : '');
 
   const connect = port => {
     let persistent = false;
@@ -214,7 +223,14 @@
         }
         ranges.clear();
         // extract keywords
-        const keywords = parse(request);
+        const {keywords, ignored} = parse(request);
+
+        // per-keyword feedback; a bad keyword is reported and skipped
+        // while the rest of the query keeps working
+        const warns = [];
+        for (const keyword of ignored) {
+          warns.push('"' + keyword + '" (too short)');
+        }
 
         const matches = new Map();
 
@@ -222,9 +238,14 @@
         // document. keywords with the r command are real regexps,
         // everything else is a literal case-insensitive scan
         const matchers = [];
-        try {
-          for (const m of matrix(keywords)) {
-            if (m.command.includes('r')) {
+        for (const m of matrix(keywords)) {
+          // a command without any known letter (r, u, b, h) is likely a
+          // typo; keep the lenient literal search but report it
+          if (m.command && /[rubh]/.test(m.command) === false) {
+            warns.push('"' + m.keyword + '" (unknown command)');
+          }
+          if (m.command.includes('r')) {
+            try {
               const regexp = new RegExp(m.pk, 'ig');
               matchers.push({
                 command: m.command,
@@ -237,18 +258,23 @@
                 }
               });
             }
-            else {
-              const matcher = literal(m.pk);
-              matcher.command = m.command;
-              matcher.type = m.type;
-              matchers.push(matcher);
+            catch (e) {
+              warns.push('"' + m.keyword + '" (invalid regexp)');
             }
           }
+          else {
+            const matcher = literal(m.pk);
+            matcher.command = m.command;
+            matcher.type = m.type;
+            matchers.push(matcher);
+          }
         }
-        catch (e) {
+        // nothing is searchable while the query had keywords; report as
+        // a hard error. an empty query keeps the old silent 0/0 behavior
+        if (matchers.length === 0 && warns.length) {
           port.postMessage({
             method: 'clean',
-            clean: e.message
+            clean: 'No valid keywords. ' + joinWarns(warns)
           });
           return;
         }
@@ -364,7 +390,9 @@
         port.postMessage({
           method: 'stat',
           offset: self.gyhJud.offset,
-          total: ranges.size
+          total: ranges.size,
+          warn: joinWarns(warns),
+          warnCount: warns.length
         });
       }
       else if (request.method === 'navigate') {
