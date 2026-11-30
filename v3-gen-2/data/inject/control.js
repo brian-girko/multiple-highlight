@@ -199,7 +199,22 @@
   const yieldNow = () => self.scheduler?.yield?.() ||
     new Promise(resolve => setTimeout(resolve, 0));
 
+  /* the registries below require the CSS Custom Highlight API; report
+     its absence through the normal 'clean' channel instead of throwing
+     (a throw inside this listener would leave the popup waiting
+     forever). Firefox ships the JS API in 140 but the ::highlight()
+     pseudo-element only in 149, so the selector is probed as well */
+  const supported = typeof Highlight === 'function' && !!self.CSS?.highlights &&
+    (self.CSS.supports ? self.CSS.supports('selector(::highlight(msh))') : true);
+
   const connect = port => {
+    if (supported === false) {
+      port.postMessage({
+        method: 'clean',
+        clean: 'Highlighting is not supported in this browser'
+      });
+      return;
+    }
     let persistent = false;
     let alive = true;
 

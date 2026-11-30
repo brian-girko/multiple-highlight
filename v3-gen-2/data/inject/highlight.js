@@ -295,6 +295,18 @@
   self.range = range;
   self.search = search;
   self.literal = literal;
+
+  /* extension-owned readiness sentinel; it lives in this extension's
+     isolated world, so page globals can neither fake it nor collide
+     with it (the retired `typeof Mark` probe was vulnerable to both).
+     v must match utils.version in data/popup/utils.js. css keeps the
+     exact text of the stylesheet the extension last inserted so a
+     changed one can be removed before it is replaced; it survives
+     re-injection because the old stylesheet is still in the document */
+  self.__msh = {
+    v: 1,
+    css: self.__msh?.css || null
+  };
 }
 
 // eslint-disable-next-line semi

@@ -34,60 +34,71 @@ const utils = {
     'no-active-rule': false,
     'navigation': 'enter'
   },
-  async once(tabId) {
+  /* version of /data/inject/highlight.js; bump it whenever the helper
+     changes so tabs prepared by an older build re-inject the helper on
+     their next use. must match the value highlight.js writes into the
+     extension-owned sentinel (self.__msh) */
+  version: 1,
+  /* readiness probe: the sentinel only exists in this extension's
+     isolated world, so page globals can neither fake it nor collide
+     with it */
+  async probe(tabId) {
     const r = await chrome.scripting.executeScript({
       target: {
         tabId
       },
-      func: () => typeof Mark
+      func: () => self.__msh || null
     });
     if (r[0] === undefined) { // Firefox
       throw Error('Cannot Access This Tab');
     }
-    return r[0].result === 'undefined';
+    return r[0].result || null;
   },
-  async prepare(tabId) {
+  /* the injected stylesheet rebuilt from the current preferences;
+     highlight pseudo-elements only accept background-color, not the
+     background shorthand */
+  css() {
     const {colors} = utils.prefs;
     let code = `
       ::highlight(type-a) {
         color: ${colors.a[0]};
-        background: ${colors.a[1]};
+        background-color: ${colors.a[1]};
       }
       ::highlight(type-b) {
         color: ${colors.b[0]};
-        background: ${colors.b[1]};
+        background-color: ${colors.b[1]};
       }
       ::highlight(type-c) {
         color: ${colors.c[0]};
-        background: ${colors.c[1]};
+        background-color: ${colors.c[1]};
       }
       ::highlight(type-d) {
         color: ${colors.d[0]};
-        background: ${colors.d[1]};
+        background-color: ${colors.d[1]};
       }
       ::highlight(type-e) {
         color: ${colors.e[0]};
-        background: ${colors.e[1]};
+        background-color: ${colors.e[1]};
       }
       ::highlight(type-f) {
         color: ${colors.f[0]};
-        background: ${colors.f[1]};
+        background-color: ${colors.f[1]};
       }
       ::highlight(type-g) {
         color: ${colors.g[0]};
-        background: ${colors.g[1]};
+        background-color: ${colors.g[1]};
       }
       ::highlight(type-h) {
         color: ${colors.h[0]};
-        background: ${colors.h[1]};
+        background-color: ${colors.h[1]};
       }
       ::highlight(type-i) {
         color: ${colors.i[0]};
-        background: ${colors.i[1]};
+        background-color: ${colors.i[1]};
       }
       ::highlight(type-j) {
         color: ${colors.j[0]};
-        background: ${colors.j[1]};
+        background-color: ${colors.j[1]};
       }`;
     // the dedicated active-mark rule is skipped when the user opts out
     // (no-active-rule); the type-_ registry stays registered, an
@@ -96,7 +107,7 @@ const utils = {
       code += `
       ::highlight(type-_) {
         color: ${colors._[0]};
-        background: ${colors._[1]};
+        background-color: ${colors._[1]};
       }`;
     }
     // foreground-only rules for keywords that carry a decoration
@@ -108,7 +119,7 @@ const utils = {
         code += `
       ::highlight(fg-${key}) {
         color: ${color};
-        background: transparent;
+        background-color: transparent;
       }`;
       }
     }
@@ -121,27 +132,59 @@ const utils = {
         -webkit-text-stroke-color: currentcolor;
       }`;
     code += utils.prefs['custom-css'];
-
-    await chrome.scripting.executeScript({
-      target: {
-        tabId
-      },
-      injectImmediately: true,
-      files: ['/data/inject/highlight.js']
-    });
-    await chrome.scripting.insertCSS({
-      target: {
-        tabId,
-        allFrames: true
-      },
-      css: code
-    });
+    return code;
+  },
+  /* helper injection and CSS synchronization are independent concerns:
+     the helpers are injected only when the sentinel is missing or was
+     written by another build, while the stylesheet is replaced whenever
+     its text changed — the previous one is removed first because
+     removeCSS() matches the exact stylesheet text, so removing a
+     custom CSS or toggling no-active-rule also propagates to already
+     prepared tabs */
+  async prepare(tabId, msh) {
+    if (msh?.v !== utils.version) {
+      await chrome.scripting.executeScript({
+        target: {
+          tabId
+        },
+        injectImmediately: true,
+        files: ['/data/inject/highlight.js']
+      });
+    }
+    const code = utils.css();
+    if (msh?.css !== code) {
+      if (msh?.css) {
+        await chrome.scripting.removeCSS({
+          target: {
+            tabId,
+            allFrames: true
+          },
+          css: msh.css
+        });
+      }
+      await chrome.scripting.insertCSS({
+        target: {
+          tabId,
+          allFrames: true
+        },
+        css: code
+      });
+      // remember the exact text; a later change removes it by this text
+      await chrome.scripting.executeScript({
+        target: {
+          tabId
+        },
+        func: css => {
+          self.__msh = self.__msh || {};
+          self.__msh.css = css;
+        },
+        args: [code]
+      });
+    }
   }
 };
 utils.inject = async tabId => {
-  if (await utils.once(tabId)) {
-    return await utils.prepare(tabId);
-  }
+  return utils.prepare(tabId, await utils.probe(tabId));
 };
 
 utils.ckey = (mode, url) => {
