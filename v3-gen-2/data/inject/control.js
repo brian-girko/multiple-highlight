@@ -825,6 +825,11 @@
       if (alive === false || last === null || doc.hidden) {
         return;
       }
+      // an empty query has nothing to rebuild; the committed empty
+      // lists are already correct
+      if (last.matchers.length === 0) {
+        return;
+      }
       // a search owns the registries; try again once it committed
       if (busy) {
         schedule(doc);
@@ -925,6 +930,10 @@
           docRanges.clear();
           docTexts.clear();
           docStart.clear();
+          // drop the stale descriptor too: an auto-refresh, a
+          // visibility catch-up or a navigate must not resurrect the
+          // previous valid query through it
+          last = null;
           total = 0;
           port.postMessage({
             method: 'clean',
