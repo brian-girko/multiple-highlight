@@ -54,6 +54,20 @@ datalist.activate = () => {
   }
 };
 
+// history is persisted on idle or at commit points, not on every keystroke
+const flushHistory = () => {
+  clearTimeout(flushHistory.id);
+  if (prefs['history-enabled']) {
+    chrome.storage.local.set({
+      'history-cache': prefs['history-cache']
+    });
+  }
+};
+const saveHistory = () => {
+  clearTimeout(flushHistory.id);
+  flushHistory.id = setTimeout(flushHistory, 500);
+};
+
 chrome.storage.local.get(prefs).then(async ps => {
   Object.assign(utils.prefs, ps);
 
@@ -135,9 +149,7 @@ chrome.storage.local.get(prefs).then(async ps => {
               delete prefs['history-cache'][key];
             }
           }
-          chrome.storage.local.set({
-            'history-cache': prefs['history-cache']
-          });
+          saveHistory();
         }
       }, 300, e.target.value);
     };
@@ -146,10 +158,12 @@ chrome.storage.local.get(prefs).then(async ps => {
     search.addEventListener('keydown', e => {
       if (e.key.toLowerCase() === prefs.navigation && e.shiftKey) {
         e.preventDefault();
+        flushHistory();
         backward.click();
       }
       else if (e.key.toLowerCase() === prefs.navigation) {
         e.preventDefault();
+        flushHistory();
         forward.click();
       }
     });
@@ -161,6 +175,7 @@ chrome.storage.local.get(prefs).then(async ps => {
     }));
     backward.addEventListener('click', () => {
       datalist();
+      flushHistory();
       port.postMessage({
         method: 'navigate',
         type: 'backward',
@@ -169,6 +184,7 @@ chrome.storage.local.get(prefs).then(async ps => {
     });
     forward.addEventListener('click', () => {
       datalist();
+      flushHistory();
       port.postMessage({
         method: 'navigate',
         type: 'forward',
@@ -181,6 +197,7 @@ chrome.storage.local.get(prefs).then(async ps => {
           method: 'persistent'
         });
       }
+      flushHistory();
       window.close();
     });
     // prevent ESC from cleaning the search box
@@ -189,6 +206,7 @@ chrome.storage.local.get(prefs).then(async ps => {
         e.preventDefault();
         if (prefs['clean-on-esc'] === false) {
           if (prefs['close-on-esc']) {
+            flushHistory();
             window.close();
           }
         }
@@ -197,6 +215,7 @@ chrome.storage.local.get(prefs).then(async ps => {
             port.postMessage({
               method: 'persistent'
             });
+            flushHistory();
             window.close();
           }
           search.value = '';
@@ -229,6 +248,7 @@ chrome.storage.local.get(prefs).then(async ps => {
 search.addEventListener('search', e => {
   if (search.esc && e.target.value === '') {
     if (e.isTrusted === false) {
+      flushHistory();
       window.close();
     }
   }
@@ -242,6 +262,9 @@ search.addEventListener('input', e => {
 separator.addEventListener('change', e => chrome.storage.local.set({
   separator: e.target.value
 }));
+
+// persist history when the popup loses focus
+window.addEventListener('blur', flushHistory);
 
 // auto focus
 document.addEventListener('DOMContentLoaded', () => {
