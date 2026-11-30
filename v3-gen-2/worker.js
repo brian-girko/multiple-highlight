@@ -47,7 +47,14 @@ chrome.commands.onCommand.addListener(async command => {
           method: 'search',
           query: v.query,
           separator: prefs.separator,
-          prefs,
+          // only the values the content script reads; the full set
+          // (history cache, colors, custom CSS, ...) stays here where
+          // utils.css() needs it for the stylesheet
+          prefs: {
+            'min-length': prefs['min-length'],
+            'auto-refresh': prefs['auto-refresh'],
+            'scroll-into-view': prefs['scroll-into-view']
+          },
           origin: 'background'
         });
       }

@@ -58,6 +58,13 @@ datalist.activate = () => {
 const flushHistory = () => {
   clearTimeout(flushHistory.id);
   if (prefs['history-enabled']) {
+    // drop expired entries before the commit, not on every query
+    const now = Date.now();
+    for (const [key, o] of Object.entries(prefs['history-cache'])) {
+      if (now - o.now > prefs['history-period']) {
+        delete prefs['history-cache'][key];
+      }
+    }
     chrome.storage.local.set({
       'history-cache': prefs['history-cache']
     });
@@ -158,23 +165,24 @@ chrome.storage.local.get(prefs).then(async ps => {
           method: 'search',
           query,
           separator: separator.value,
-          prefs,
+          // only the values the content script reads; history cache,
+          // colors, custom CSS and the like stay sender-side
+          prefs: {
+            'min-length': prefs['min-length'],
+            'auto-refresh': prefs['auto-refresh'],
+            'scroll-into-view': prefs['scroll-into-view']
+          },
           origin: 'popup'
         });
         forward.disabled = true;
         backward.disabled = true;
         // save to history
         if (prefs['history-enabled']) {
-          const now = Date.now();
           prefs['history-cache'][ckey] = {
             query,
-            now
+            now: Date.now()
           };
-          for (const [key, o] of Object.entries(prefs['history-cache'])) {
-            if (now - o.now > prefs['history-period']) {
-              delete prefs['history-cache'][key];
-            }
-          }
+          // expiry pruning happens at the commit points (flushHistory)
           saveHistory();
         }
       }, 300, e.target.value);
@@ -197,7 +205,11 @@ chrome.storage.local.get(prefs).then(async ps => {
       method: 'reset',
       query: search.value,
       separator: separator.value,
-      prefs
+      prefs: {
+        'min-length': prefs['min-length'],
+        'auto-refresh': prefs['auto-refresh'],
+        'scroll-into-view': prefs['scroll-into-view']
+      }
     }));
     backward.addEventListener('click', () => {
       datalist();
@@ -205,7 +217,11 @@ chrome.storage.local.get(prefs).then(async ps => {
       port.postMessage({
         method: 'navigate',
         type: 'backward',
-        prefs
+        prefs: {
+          'min-length': prefs['min-length'],
+          'auto-refresh': prefs['auto-refresh'],
+          'scroll-into-view': prefs['scroll-into-view']
+        }
       });
     });
     forward.addEventListener('click', () => {
@@ -214,7 +230,11 @@ chrome.storage.local.get(prefs).then(async ps => {
       port.postMessage({
         method: 'navigate',
         type: 'forward',
-        prefs
+        prefs: {
+          'min-length': prefs['min-length'],
+          'auto-refresh': prefs['auto-refresh'],
+          'scroll-into-view': prefs['scroll-into-view']
+        }
       });
     });
     document.getElementById('close').addEventListener('click', e => {

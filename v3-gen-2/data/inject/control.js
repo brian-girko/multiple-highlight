@@ -128,6 +128,10 @@
       // the node <-> parsed-offset mapping does not depend on the query;
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
+      // raw (textContent) is only consumed by buildIndex; the later
+      // matching and range mapping work on parsed and index alone, so
+      // the duplicate snapshot is released here
+      cache.raw = '';
       cache.dirty = false;
       cache.suspect = false;
     }
