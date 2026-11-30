@@ -161,7 +161,30 @@
               // a node that cannot be located in the parsed content is
               // useless for bracketing matches later on
               if (offset !== null) {
-                entries.push({node, value, offset});
+                /* boundary data that does not depend on the query: the
+                   common prefix of the node and the parsed content lets
+                   range() answer its clean-node test in O(1) instead of
+                   slicing both strings on every boundary, and the
+                   leading whitespace count replaces the per-boundary
+                   trimLeft + indexOf rescan of the whole node */
+                const parsed = content.parsed;
+                let cp = 0;
+                const limit = Math.min(value.length, parsed.length - offset);
+                while (cp < limit &&
+                    value.charCodeAt(cp) === parsed.charCodeAt(offset + cp)) {
+                  cp += 1;
+                }
+                let spaces = 0;
+                while (spaces < value.length &&
+                    isSpace(value.charCodeAt(spaces))) {
+                  spaces += 1;
+                }
+                // an all-whitespace value mirrors indexOf('') === 0, so
+                // the fallback scan starts at the first unit there
+                if (spaces === value.length) {
+                  spaces = 0;
+                }
+                entries.push({node, value, offset, cp, spaces});
               }
             }
           }
@@ -177,30 +200,46 @@
   /* range */
   const range = (content, {entries, start, end}) => {
     // map a parsed boundary onto its node; returns [node, offset] or null
-    const sync = ({node, value, offset}, position) => {
+    const sync = ({node, value, offset, cp, spaces}, position) => {
       if (offset === position) {
         return [node, 0];
       }
-      const text = content.slice(offset, position);
-
-      // do we have a clean node
-      if (value.slice(0, position - offset) === text) {
-        return [node, position - offset];
+      // a boundary outside the parsed content cannot be mapped onto the
+      // node; positions from the matcher always stay inside the content,
+      // this only keeps degenerate callers from reading past the end
+      if (position < offset || position > content.length) {
+        return null;
       }
-      const spaces = value.indexOf(value.trimLeft());
+      const len = position - offset;
+
+      // do we have a clean node: the boundary sits inside the run of
+      // code units the node shares with the parsed content, so the
+      // prebuilt common prefix answers without slicing either string
+      if (len <= cp) {
+        return [node, len];
+      }
+      // the fallback compares the parsed content in place; no
+      // boundary-sized string is materialized
       let i = 0;
       let m = spaces;
       for (; m < value.length; m += 1) {
-        if (value[m] === text[i]) {
+        if (value.charCodeAt(m) === content.charCodeAt(offset + i)) {
           i += 1;
         }
-        if (i === text.length) {
+        if (i === len) {
           return [node, m + 1];
         }
       }
       // the unconsumed tail is whitespace that belongs to the gap after
       // this node; clamp the boundary to the end of the node's text
-      if (i > 0 && text.slice(i).trim() === '') {
+      let tail = true;
+      for (let t = i; t < len; t += 1) {
+        if (isSpace(content.charCodeAt(offset + t)) === false) {
+          tail = false;
+          break;
+        }
+      }
+      if (i > 0 && tail) {
         return [node, m];
       }
       return null; // cannot map the parsed offset onto this node
