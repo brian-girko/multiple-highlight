@@ -48,20 +48,39 @@
   };
 
   /* per-document content cache; invalidation is handled by a one-shot
-     MutationObserver that dies on its first callback and is regenerated
-     whenever the cached content is rebuilt. With the auto-refresh
-     preference enabled the observer stays alive instead and the caller
-     schedules a debounced re-highlight of the mutated document */
-  const caches = new WeakMap(); // doc -> {parsed, raw, index, dirty, observer}
+     MutationObserver that dies on its first content mutation (childList
+     or characterData) and is regenerated whenever the cached content is
+     rebuilt. Attribute-only mutations cannot change the text content on
+     their own; they only mark the cache suspect and keep the observer
+     alive, and a suspect cache is verified against the rendered text
+     before an expensive rebuild. With the auto-refresh preference
+     enabled the observer stays alive instead and the caller schedules a
+     debounced re-highlight of the mutated document */
+  const caches = new WeakMap(); // doc -> {parsed, raw, index, dirty, suspect, observer}
+
+  /* a content mutation changes the text for sure; an attribute mutation
+     only might have changed the rendered text (innerText), so it is
+     verified later instead of forcing a full rebuild */
+  const isContentMutation = records =>
+    records.some(record => record.type !== 'attributes');
 
   const observe = (doc, cache, onMutate) => {
     const observer = new MutationObserver(records => {
-      cache.dirty = true;
-      if (onMutate) {
-        onMutate(records, doc); // stays registered until the rebuild
-        return;
+      if (isContentMutation(records)) {
+        cache.dirty = true;
+        if (onMutate) {
+          onMutate(records, doc); // stays registered until the rebuild
+          return;
+        }
+        observer.disconnect(); // one-shot: kill on first dirty call
       }
-      observer.disconnect(); // one-shot: kill on first dirty call
+      else {
+        cache.suspect = true;
+        if (onMutate) {
+          onMutate(records, doc); // schedules a cheap verification
+        }
+        // no disconnect: a later content mutation must still be caught
+      }
     });
     observer.observe(doc, { // document node: catches body replacement too
       childList: true,
@@ -72,11 +91,27 @@
     return observer;
   };
 
+  /* a suspect cache was only mutated in its attributes; the rendered
+     text (innerText) is the single source of truth for the snapshot, so
+     an identical rendering proves the cache is still accurate. clears
+     the flag and promotes the cache to dirty on a mismatch */
+  const verifySuspect = (doc, cache) => {
+    cache.suspect = false;
+    if (doc.body.innerText === cache.parsed) {
+      return true; // attribute churn changed nothing visible
+    }
+    cache.dirty = true;
+    return false;
+  };
+
   const getContent = (doc, onMutate) => {
     let cache = caches.get(doc);
     if (!cache) {
-      cache = {parsed: '', raw: '', index: [], lower: undefined, dirty: true, observer: null};
+      cache = {parsed: '', raw: '', index: [], lower: undefined, dirty: true, suspect: false, observer: null};
       caches.set(doc, cache);
+    }
+    if (cache.dirty === false && cache.suspect && verifySuspect(doc, cache)) {
+      return cache; // attribute churn kept the rendered text identical
     }
     if (cache.dirty) {
       cache.observer?.disconnect(); // kills persistent observers of a rebuild
@@ -94,6 +129,7 @@
       // build it with the content so searches only do the matching phase
       cache.index = buildIndex(doc.body, cache);
       cache.dirty = false;
+      cache.suspect = false;
     }
     return cache;
   };
@@ -508,8 +544,14 @@
         return;
       }
       const cache = caches.get(doc);
-      if (!cache || cache.dirty === false) {
+      if (!cache) {
+        return;
+      }
+      if (cache.dirty === false && cache.suspect === false) {
         return; // already rebuilt by a newer search
+      }
+      if (cache.dirty === false && verifySuspect(doc, cache)) {
+        return; // the attribute changes did not alter the rendered text
       }
       const {request, matchers} = last;
       docRanges.set(doc, highlightDoc(doc, request, matchers));
@@ -519,8 +561,10 @@
     };
 
     const schedule = doc => {
+      // trailing debounce: each mutation batch restarts the timer so
+      // the refresh runs once, 300ms after the last batch
       if (timers.has(doc)) {
-        return; // a refresh is already pending
+        clearTimeout(timers.get(doc));
       }
       timers.set(doc, setTimeout(() => {
         timers.delete(doc);
@@ -535,12 +579,14 @@
     };
 
     const onVisibility = () => {
-      // mutations of a hidden document are not refreshed; catch up
-      // when it becomes visible again
-      if (document.hidden === false && last) {
+      // mutations of a hidden document are not refreshed; catch up when
+      // it becomes visible again. auto-refresh only: without it the
+      // dirty caches are rebuilt by the next search or navigation
+      if (document.hidden === false && last &&
+          last.request.prefs['auto-refresh'] === true) {
         for (const doc of docs) {
           const cache = caches.get(doc);
-          if (cache && cache.dirty) {
+          if (cache && (cache.dirty || cache.suspect)) {
             refreshDoc(doc);
           }
         }
@@ -606,17 +652,32 @@
       else if (request.method === 'navigate') {
         // honor dirty caches: a document whose content changed since
         // the last search is rebuilt first, so navigation cannot use
-        // ranges that point into replaced or detached nodes
+        // ranges that point into replaced or detached nodes. only the
+        // stale documents are rebuilt so the surviving matches keep
+        // their flat numbering
         let stale = false;
-        for (const doc of docs) {
-          const cache = caches.get(doc);
-          if (cache && cache.dirty) {
-            stale = true;
-            break;
+        if (last) {
+          for (const doc of docs) {
+            const cache = caches.get(doc);
+            if (!cache) {
+              continue;
+            }
+            // an attribute-only mutation needs verification; a content
+            // mutation is stale for sure
+            if (cache.dirty === false && cache.suspect &&
+                verifySuspect(doc, cache)) {
+              continue;
+            }
+            if (cache.dirty) {
+              stale = true;
+              docRanges.set(doc, highlightDoc(doc, last.request, last.matchers));
+            }
           }
-        }
-        if (stale && last) {
-          runSearch(last.request, false); // no scroll; navigate scrolls below
+          if (stale) {
+            rebuildRanges();
+            // re-validate the remembered offset like a full search does
+            activate(false, last.request.prefs);
+          }
         }
         if (ranges.size === 0) {
           postStat();
