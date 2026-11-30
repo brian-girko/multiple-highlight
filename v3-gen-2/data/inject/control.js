@@ -414,13 +414,15 @@
       }
     };
 
-    /* activate the range at self.gyhJud.offset */
-    const activate = (scroll, prefs) => {
+    /* activate the range at self.gyhJud.offset; validate compares the
+       remembered match text with the text at the offset so a rebuilt
+       list (fresh search) cannot point at an unrelated match */
+    const activate = (scroll, prefs, validate = true) => {
       if (ranges.size) {
         if (self.gyhJud.offset >= ranges.size) {
           self.gyhJud.offset = 0;
         }
-        if (self.gyhJud.offset > 0) {
+        if (validate && self.gyhJud.offset > 0) {
           const r = ranges.get(self.gyhJud.offset);
           if (self.gyhJud.match !== r.toString()) {
             self.gyhJud.offset = 0;
@@ -598,11 +600,22 @@
           postStat();
           return;
         }
+        // validate the position before stepping: a rebuilt list (fresh
+        // search or auto-refresh) may have shifted the indices; from an
+        // invalid position navigation restarts at the first match
+        if (self.gyhJud.offset > 0) {
+          const r = ranges.get(self.gyhJud.offset);
+          if (!r || self.gyhJud.match !== r.toString()) {
+            self.gyhJud.offset = 0;
+          }
+        }
         const size = ranges.size;
         self.gyhJud.offset = (size + self.gyhJud.offset + (request.type === 'forward' ? +1 : -1)) % size;
+        // activate; no validation: the offset was checked above and the
+        // new position is the one this navigation chose
+        activate(true, request.prefs, false);
+        // report after activation so the counter shows the real offset
         postStat();
-        // activate
-        activate(true, request.prefs);
       }
     });
     port.onDisconnect.addListener(disconnect);
