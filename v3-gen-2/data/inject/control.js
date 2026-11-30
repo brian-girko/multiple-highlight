@@ -187,12 +187,14 @@
       }
     };
 
+    // trim before any use so separators around whitespace cannot leak
+    // into the matched value or split one query into duplicate keys
     if (separator === 'false') {
-      add(query);
+      add(query.trim());
     }
     else {
       for (const keyword of query.split(separator)) {
-        add(keyword);
+        add(keyword.trim());
       }
     }
 
