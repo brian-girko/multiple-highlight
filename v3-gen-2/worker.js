@@ -61,20 +61,31 @@ chrome.commands.onCommand.addListener(async command => {
           tabId: tab.id
         },
         injectImmediately: true,
-        files: ['/data/inject/mark.es6.js']
-      });
-      await chrome.scripting.executeScript({
-        target: {
-          tabId: tab.id
-        },
         func: () => {
-          /* global Mark */
-          const instance = new Mark(document.body);
-          delete window.cache;
-          delete window.query;
-          delete window.offset;
-          delete window.total;
-          instance.unmark();
+          // collect the top document plus all accessible (same-origin) frames
+          const wins = [window];
+          for (let i = 0; i < self.frames.length; i += 1) {
+            const frame = self.frames[i];
+            try {
+              frame.location.href;
+              wins.push(frame);
+            }
+            catch (e) {}
+          }
+          // clear the CSS Custom Highlight API registries
+          for (const win of wins) {
+            try {
+              for (const highlight of win.CSS.highlights.values()) {
+                highlight.clear();
+              }
+            }
+            catch (e) {}
+          }
+          // reset the navigation state
+          self.gyhJud = {
+            offset: 0,
+            match: ''
+          };
         }
       });
     }
