@@ -8,8 +8,11 @@
 
   const scrollRangeIntoViewIfNeeded = (range, prefs) => {
     const rect = range.getBoundingClientRect();
-    // find the top offset of the document that this range belongs to
-    let offset = 0;
+    // find the top and left offsets of the document that this range
+    // belongs to; getBoundingClientRect is viewport-relative, so the
+    // frame rects are exactly the missing per-axis offsets
+    let top = 0;
+    let left = 0;
     try {
       let win = range.startContainer.ownerDocument?.defaultView || window;
       while (win && win !== win.parent) {
@@ -20,8 +23,9 @@
         for (let i = 0; i < iframes.length; i++) {
           const iframe = iframes[i];
           if (iframe.contentWindow === win) {
-            const rect = iframe.getBoundingClientRect();
-            offset += rect.top;
+            const box = iframe.getBoundingClientRect();
+            top += box.top;
+            left += box.left;
             win = win.parent;
             found = true;
             break;
@@ -33,10 +37,10 @@
     catch (e) {}
 
     const isInViewport = (
-      rect.top + offset >= 0 &&
-      rect.left + offset >= 0 &&
-      rect.bottom + offset <= (window.innerHeight || document.documentElement.clientHeight) &&
-      rect.right + offset <= (window.innerWidth || document.documentElement.clientWidth)
+      rect.top + top >= 0 &&
+      rect.left + left >= 0 &&
+      rect.bottom + top <= (window.innerHeight || document.documentElement.clientHeight) &&
+      rect.right + left <= (window.innerWidth || document.documentElement.clientWidth)
     );
 
     if (!isInViewport) {
@@ -217,6 +221,45 @@
   const supported = typeof Highlight === 'function' && !!self.CSS?.highlights &&
     (self.CSS.supports ? self.CSS.supports('selector(::highlight(msh))') : true);
 
+  /* the top document plus every accessible (same-origin) subframe at
+     any depth, in depth-first order. the order defines the flat match
+     numbering, so it is deterministic for a given frame tree. a frame
+     whose document has no body (SVG/XML documents, frames still
+     loading) cannot be highlighted and is skipped; refreshDocs adopts
+     it once it has one */
+  const collectDocs = () => {
+    const found = [document];
+    const walk = win => {
+      for (let i = 0; i < win.frames.length; i += 1) {
+        try {
+          const frame = win.frames[i];
+          frame.location.href; // same-origin probe
+          const doc = frame.document;
+          if (doc.body) {
+            found.push(doc);
+            walk(frame);
+          }
+        }
+        catch (e) {} // cross-origin (or gone) frame
+      }
+    };
+    walk(window);
+    return found;
+  };
+
+  /* the scope of one document: the selection registry (every
+     activation touches it) plus a map of lazily created style
+     registries. a ::highlight(name) rule with no registered Highlight
+     paints nothing, so the 20 keyword and 2 decoration registries
+     only need their Highlight object at the moment a match first uses
+     that style */
+  const makeScope = doc => {
+    const selection = new Highlight();
+    selection.priority = 2;
+    doc.defaultView.CSS.highlights.set('type-_', selection);
+    return {selection, highlights: new Map()};
+  };
+
   const connect = port => {
     if (supported === false) {
       port.postMessage({
@@ -228,47 +271,27 @@
     let persistent = false;
     let alive = true;
 
-    const docs = [document];
-    for (let i = 0; i < self.frames.length; i+=1) {
-      const frame = self.frames[i];
-      try {
-        frame.location.href;
-        docs.push(frame.document);
-      }
-      catch (e) {}
-    }
+    const docs = collectDocs();
     const scope = new Map();
     for (const doc of docs) {
-      // selection
-      const selection = new Highlight();
-      selection.priority = 2;
-      doc.defaultView.CSS.highlights.set('type-_', selection);
-      // highlights
-      const highlights = new Map();
-      for (const ch of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) {
-        const highlight = new Highlight();
-        doc.defaultView.CSS.highlights.set('type-' + ch, highlight);
-
-        highlights.set(ch, highlight);
-      }
-      // foreground-only registries; keywords that carry a decoration
-      // command (u/b) but no h command render here instead
-      for (const ch of ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j']) {
-        const highlight = new Highlight();
-        doc.defaultView.CSS.highlights.set('fg-' + ch, highlight);
-
-        highlights.set('fg-' + ch, highlight);
-      }
-      // decoration registries shared by all keywords
-      for (const ch of ['u', 'b']) {
-        const highlight = new Highlight();
-        doc.defaultView.CSS.highlights.set('deco-' + ch, highlight);
-
-        highlights.set('deco-' + ch, highlight);
-      }
-
-      scope.set(doc, {selection, highlights});
+      scope.set(doc, makeScope(doc));
     }
+
+    /* registry accessor: the Highlight object of one style is created
+       on the document the first time that style is used. the type
+       registries are keyed by their bare letter but named 'type-x' in
+       the CSS registry; fg/deco keys carry their full name */
+    const registry = (doc, key) => {
+      const highlights = scope.get(doc).highlights;
+      let highlight = highlights.get(key);
+      if (highlight === undefined) {
+        highlight = new Highlight();
+        doc.defaultView.CSS.highlights.set(
+          key.length === 1 ? 'type-' + key : key, highlight);
+        highlights.set(key, highlight);
+      }
+      return highlight;
+    };
 
     /* matches of the last search, grouped per document (in docs order)
        so that a single document can be re-highlighted on DOM mutation
@@ -618,7 +641,12 @@
 
     /* the only writer of a document's registries; replacing the old
        list in one step keeps the previous highlights visible until
-       the new result is ready (no blank/flicker period) */
+       the new result is ready (no blank/flicker period). clearing the
+       lazily created registries of the previous commit covers styles
+       the new list no longer uses. follow-up optimization (profile
+       first): group the ranges by registry and initialize each one in
+       chunks / wholesale through new Highlight(...) instead of one
+       add() call per range */
     const commitDoc = (doc, list) => {
       const highlights = scope.get(doc).highlights;
       for (const highlight of highlights.values()) {
@@ -626,12 +654,12 @@
       }
       scope.get(doc).selection.clear();
       for (const {r, ch, u, b} of list) {
-        highlights.get(ch).add(r);
+        registry(doc, ch).add(r);
         if (u) {
-          highlights.get('deco-u').add(r);
+          registry(doc, 'deco-u').add(r);
         }
         if (b) {
-          highlights.get('deco-b').add(r);
+          registry(doc, 'deco-b').add(r);
         }
       }
     };
@@ -645,6 +673,47 @@
         n += (docRanges.get(doc) || []).length;
       }
       total = n;
+    };
+
+    /* bring the document list back in sync with the current frame
+       tree: same-origin subframes at any depth are adopted (a late
+       loading frame, an iframe that navigated to a new same-origin
+       document), documents whose frame navigated away, disappeared or
+       turned cross-origin are evicted. returns true when the document
+       set changed; callers recalculate() and re-validate the active
+       offset in that case, since the flat numbering may have shifted */
+    const refreshDocs = () => {
+      const found = collectDocs();
+      let changed = false;
+      for (let i = docs.length - 1; i >= 0; i -= 1) {
+        const doc = docs[i];
+        if (found.includes(doc) === false) {
+          changed = true;
+          const id = timers.get(doc);
+          if (id !== undefined) {
+            clearTimeout(id);
+            timers.delete(doc);
+          }
+          caches.get(doc)?.observer?.disconnect();
+          scope.delete(doc);
+          docRanges.delete(doc);
+          docTexts.delete(doc);
+          docStart.delete(doc);
+        }
+      }
+      for (const doc of found) {
+        if (scope.has(doc) === false) {
+          changed = true;
+          scope.set(doc, makeScope(doc));
+        }
+      }
+      if (changed) {
+        // restore the deterministic depth-first order; the flat match
+        // numbering follows it
+        docs.length = 0;
+        docs.push(...found);
+      }
+      return changed;
     };
 
     /* resolve a flat index to {doc, docIndex, item}; the per-document
@@ -829,6 +898,9 @@
       const id = ++searchId;
       busy = true;
       try {
+        // adopt new and evict navigated-away frames before matching
+        refreshDocs();
+
         // extract keywords
         const {keywords, ignored} = parse(request);
 
@@ -936,35 +1008,40 @@
         // are used; the incoming commit re-validates the offset by
         // text like any full search does
         if (busy === false) {
-          let stale = false;
+          // adopt late frames and evict navigated-away ones first; a
+          // changed document set shifts the flat numbering, so it
+          // counts as stale as well
+          let stale = refreshDocs();
           if (last) {
             for (const doc of docs) {
               const cache = caches.get(doc);
-              if (!cache) {
-                continue;
-              }
-              // an attribute-only mutation needs verification; a content
-              // mutation is stale for sure
-              if (cache.dirty === false && cache.suspect &&
-                  verifySuspect(doc, cache)) {
-                continue;
-              }
-              if (cache.dirty) {
-                stale = true;
-                const out = await highlightDoc(doc, last.request,
-                  last.matchers, searchId, false, last.sig);
-                // an abandoned scan keeps the previous list
-                if (out) {
-                  docRanges.set(doc, out.list);
-                  docTexts.set(doc, out.texts);
+              if (cache) {
+                // an attribute-only mutation needs verification; a content
+                // mutation is stale for sure
+                if (cache.dirty === false && cache.suspect &&
+                    verifySuspect(doc, cache)) {
+                  continue;
+                }
+                if (cache.dirty === false) {
+                  continue; // already rebuilt by a newer search
                 }
               }
+              // a document adopted after the last search (a late frame
+              // or a navigated iframe) has no cache yet and is built here
+              stale = true;
+              const out = await highlightDoc(doc, last.request,
+                last.matchers, searchId, false, last.sig);
+              // an abandoned scan keeps the previous list
+              if (out) {
+                docRanges.set(doc, out.list);
+                docTexts.set(doc, out.texts);
+              }
             }
-            if (stale) {
-              recalculate();
-              // re-validate the remembered offset like a full search does
-              activate(false, last.request.prefs);
-            }
+          }
+          if (stale) {
+            recalculate();
+            // re-validate the remembered offset like a full search does
+            activate(false, last?.request?.prefs);
           }
         }
         if (total === 0) {

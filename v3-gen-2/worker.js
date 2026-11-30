@@ -73,21 +73,31 @@ chrome.commands.onCommand.addListener(async command => {
         },
         injectImmediately: true,
         func: () => {
-          // collect the top document plus all accessible (same-origin) frames
+          // collect this document plus all accessible (same-origin)
+          // subframes, at any depth
           const wins = [window];
-          for (let i = 0; i < self.frames.length; i += 1) {
-            const frame = self.frames[i];
-            try {
-              frame.location.href;
-              wins.push(frame);
+          const walk = win => {
+            for (let i = 0; i < win.frames.length; i += 1) {
+              const frame = win.frames[i];
+              try {
+                frame.location.href;
+                wins.push(frame);
+                walk(frame);
+              }
+              catch (e) {}
             }
-            catch (e) {}
+          };
+          walk(window);
+          // clear only the extension-owned registries; the website may
+          // keep its own highlights in the same registry API
+          const names = ['type-_', 'deco-u', 'deco-b'];
+          for (const ch of 'abcdefghij') {
+            names.push('type-' + ch, 'fg-' + ch);
           }
-          // clear the CSS Custom Highlight API registries
           for (const win of wins) {
             try {
-              for (const highlight of win.CSS.highlights.values()) {
-                highlight.clear();
+              for (const name of names) {
+                win.CSS.highlights.get(name)?.clear();
               }
             }
             catch (e) {}
