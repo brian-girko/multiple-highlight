@@ -124,7 +124,7 @@
       const command = keyword.indexOf(':') === -1 ? '' : keyword.split(':')[0].toLowerCase();
       const pk = command ? keyword.substr(command.length + 1) : keyword;
 
-      const type = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'][n % 9];
+      const type = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'][n % 10];
       matrix.add({command, pk, type});
 
       n += 1;
