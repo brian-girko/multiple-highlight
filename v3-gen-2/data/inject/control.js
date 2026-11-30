@@ -544,7 +544,7 @@
         warns.push('"' + keyword + '" (too short)');
       }
 
-      const {matchers, mwarns} = buildMatchers(keywords);
+      const {matchers, warns: mwarns} = buildMatchers(keywords);
       warns.push(...mwarns);
 
       // nothing is searchable while the query had keywords; report as
