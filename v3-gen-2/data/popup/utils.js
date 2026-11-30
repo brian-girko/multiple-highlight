@@ -16,8 +16,6 @@ const utils = {
     'history-cache': {},
     'history-period': 10 * 24 * 60 * 60 * 1000,
     'history-mode': 'url', // url, hostname, global
-    'shadow-size': 0,
-    'shadow-size-active': 0,
     'colors': {
       'a': ['#666666', '#ffff00'],
       'b': ['#666666', '#ffc501'],
@@ -89,14 +87,21 @@ const utils = {
       ::highlight(type-j) {
         color: ${colors.j[0]};
         background: ${colors.j[1]};
-      }
+      }`;
+    // the dedicated active-mark rule is skipped when the user opts out
+    // (no-active-rule); the type-_ registry stays registered, an
+    // unstyled custom highlight paints nothing per the highlight spec
+    if (utils.prefs['no-active-rule'] !== true) {
+      code += `
       ::highlight(type-_) {
         color: ${colors._[0]};
         background: ${colors._[1]};
       }`;
+    }
     // foreground-only rules for keywords that carry a decoration
     // command (u/b) without the h command; the active mark has no
-    // foreground-only variant since it keeps its dedicated rule
+    // foreground-only variant since it has its own dedicated rule
+    // (unless no-active-rule suppresses that rule)
     for (const [key, [color]] of Object.entries(colors)) {
       if (key !== '_') {
         code += `

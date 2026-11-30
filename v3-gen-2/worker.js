@@ -23,6 +23,10 @@ chrome.commands.onCommand.addListener(async command => {
     if (tabs.length) {
       const tab = tabs[0];
       const prefs = await chrome.storage.local.get(utils.prefs);
+      // merge onto utils.prefs so that the generated CSS (colors,
+      // custom-css, no-active-rule) reflects the stored options;
+      // matches what the popup does before utils.inject
+      Object.assign(utils.prefs, prefs);
       const ckey = utils.ckey(prefs['history-mode'], tab.url);
 
       const v = prefs['history-cache'][ckey];

@@ -36,13 +36,11 @@
       <col>
       <col width="90px">
       <col width="90px">
-      <col width="90px">
     </colgroup>
     <tr>
       <td></td>
       <td>Front</td>
       <td>Background</td>
-      <td>Box</td>
     </tr>
     <tr id="a">
       <td>Mark 1</td>
@@ -100,7 +98,7 @@
       <td><input type="color"></td>
     </tr>
   </table>
-  <textarea id="custom-css" rows=6 placeholder="Custom styles to overwrite default ones. To match active marker use 'mark[data-markjs=&quot;true&quot;][data-active=&quot;true&quot;]' and to match the first marker use '.mark00'"></textarea>
+  <textarea id="custom-css" rows=6 placeholder="Custom styles to overwrite default ones. Keywords use ::highlight(type-a) through ::highlight(type-j), the active match uses ::highlight(type-_), foreground-only keywords use ::highlight(fg-a) through ::highlight(fg-j), and decorations use ::highlight(deco-u) and ::highlight(deco-b)"></textarea>
 
   <p>
     <input type="button" id="support" value="Support Development">
