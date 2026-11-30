@@ -246,10 +246,23 @@
       return found;
     };
 
+    let empty = -1; // index of the last zero-length match
     for (;;) {
       const match = matcher.exec(content.parsed, content);
       // is the match valid
       if (match) {
+        // defensive: a zero-length match cannot advance a global
+        // regexp's lastIndex, so a matcher repeating the same empty
+        // match would loop here forever; matchers are expected to
+        // retire themselves on empty matches, this only catches one
+        // that misbehaves
+        if (match[0].length === 0) {
+          if (match.index === empty) {
+            break;
+          }
+          empty = match.index;
+          continue;
+        }
         if (validate(match) !== true) {
           continue;
         }

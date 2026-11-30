@@ -255,7 +255,7 @@
     // build the per-keyword matchers; they do not depend on the
     // document. keywords with the r command are real regexps,
     // everything else is a literal case-insensitive scan
-    const buildMatchers = keywords => {
+    const buildMatchers = (keywords, warn = () => {}) => {
       const warns = [];
       const matchers = [];
       for (const m of matrix(keywords)) {
@@ -266,12 +266,30 @@
         }
         if (m.command.includes('r')) {
           try {
+            // catastrophic backtracking is a separate (unsolved) risk;
+            // containing it would need a worker-isolated scan
             const regexp = new RegExp(m.pk, 'ig');
+            let dead = false;
             matchers.push({
               command: m.command,
               type: m.type,
+              get dead() {
+                return dead;
+              },
               exec(parsed) {
-                return regexp.exec(parsed);
+                if (dead) {
+                  return null;
+                }
+                const r = regexp.exec(parsed);
+                // a zero-length match cannot advance lastIndex, so the
+                // scan would re-validate the same position forever;
+                // retire the matcher and report it instead
+                if (r && r[0].length === 0) {
+                  dead = true;
+                  warn('"' + m.keyword + '" (zero-length match)');
+                  return null;
+                }
+                return r;
               },
               reset() {
                 regexp.lastIndex = 0;
@@ -347,6 +365,9 @@
       // positions and re-register the exhausted ones
       regexps = new Map();
       for (const reg of matchers) {
+        if (reg.dead) {
+          continue; // retired by a zero-length match in an earlier scan
+        }
         reg.reset();
         regexps.set(reg, reg);
       }
@@ -546,7 +567,8 @@
         warns.push('"' + keyword + '" (too short)');
       }
 
-      const {matchers, warns: mwarns} = buildMatchers(keywords);
+      const {matchers, warns: mwarns} = buildMatchers(keywords,
+        warn => warns.push(warn));
       warns.push(...mwarns);
 
       // nothing is searchable while the query had keywords; report as
