@@ -12,14 +12,19 @@
     if (nodeValue.trim() === '') {
       return [null, index];
     }
-    // exactly matched node
-    if (isSpace(nodeValue.charCodeAt(0)) === false) {
+    // exactly matched node; the +1 offset is only meaningful when the
+    // parsed content sits on a separator here (the newline innerText
+    // inserts between blocks), otherwise a self-periodic text would
+    // align one position late and steal the next node's offsets
+    if (isSpace(nodeValue.charCodeAt(0)) === false &&
+      isSpace(content.charCodeAt(index))) {
       if (nodeValue.toLowerCase() === content.slice(index + 1, index + nodeValue.length + 1).toLowerCase()) {
         return [index + 1, index + nodeValue.length + 1];
       }
     }
     // per-character checking
     const signature = nodeValue.replace(/\s/g, '');
+    const start = index; // position the caller retries from on failure
     let i = 0;
     let s = null; // first none-space index in of nodeValue in content
 
@@ -82,6 +87,13 @@
       i += 1;
     }
 
+    // the parsed content ran out before the whole signature was
+    // consumed: a partial match is a mismatch, and the caller's position
+    // is restored so the nodes that follow can retry from here
+    if (i < signature.length) {
+      return [null, start];
+    }
+
     return [s, index];
   };
   /* Build the query-independent node <-> parsed-offset mapping. It only
@@ -90,6 +102,42 @@
   const buildIndex = (element, content) => {
     const walker = document.createTreeWalker(element, NodeFilter.SHOW_TEXT);
     const entries = [];
+
+    /* whether a text node's parent takes part in the rendering and can
+       therefore contribute to the parsed content: innerText reports
+       neither display:none nor visibility:hidden text, and no SVG text
+       at all. without this gate a hidden node whose text happens to
+       align with the parsed content would steal the offsets that belong
+       to the visible nodes around it */
+    const svgNS = 'http://www.w3.org/2000/svg';
+    let parent = null; // memo: consecutive text nodes usually share a parent
+    let rendered = false;
+    const isRendered = node => {
+      const p = node.parentElement;
+      if (p === parent) {
+        return rendered;
+      }
+      parent = p;
+      if (p === null || p.namespaceURI === svgNS) {
+        rendered = false;
+      }
+      else if (p.checkVisibility) {
+        rendered = p.checkVisibility({checkVisibilityCSS: true}) || (
+          // display:contents generates no box for the parent itself,
+          // yet its children still render
+          getComputedStyle(p).display === 'contents'
+        );
+      }
+      else {
+        // legacy fallback: visibility is inherited, and a parent without
+        // any box sits in a display:none subtree
+        const style = getComputedStyle(p);
+        rendered = style.display === 'contents' || (
+          style.visibility === 'visible' && p.getClientRects().length !== 0
+        );
+      }
+      return rendered;
+    };
 
     let rawIndex = 0; // track position in the raw content
     let parsedIndex = 0; // track position in the parsed content
@@ -102,24 +150,25 @@
       if (content.raw.startsWith(value, rawIndex)) {
         rawIndex += value.length;
 
-        try {
-          const [offset, end] = compare(value, content.parsed, parsedIndex);
+        // a node that innerText cannot report is absent from the parsed
+        // content; comparing it would only risk a coincidental match
+        if (isRendered(node)) {
+          try {
+            const [offset, end] = compare(value, content.parsed, parsedIndex);
 
-          if (end !== parsedIndex) {
-            parsedIndex = end;
-            if (node.parentNode?.namespaceURI === 'http://www.w3.org/2000/svg') {
-              throw Error('SVG_PARENT');
-            }
-            // a node that cannot be located in the parsed content is
-            // useless for bracketing matches later on
-            if (offset !== null) {
-              entries.push({node, value, offset});
+            if (end !== parsedIndex) {
+              parsedIndex = end;
+              // a node that cannot be located in the parsed content is
+              // useless for bracketing matches later on
+              if (offset !== null) {
+                entries.push({node, value, offset});
+              }
             }
           }
-        }
-        // Skip invisible or mismatched nodes
-        catch (e) {
-          // console.log('[hidden]', value);
+          // Skip mismatched nodes
+          catch (e) {
+            // console.log('[hidden]', value);
+          }
         }
       }
     }
