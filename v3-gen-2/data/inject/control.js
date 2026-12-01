@@ -602,11 +602,14 @@
      registries. a ::highlight(name) rule with no registered Highlight
      paints nothing, so the 20 keyword and 2 decoration registries
      only need their Highlight object at the moment a match first uses
-     that style */
+     that style. every registry name is prefixed with 'msh-': the
+     registry is one global map per document shared with the page, and
+     generic names like 'type-a' would let setup and painting overwrite
+     or delete page-owned highlights */
   const makeScope = doc => {
     const selection = new Highlight();
     selection.priority = 2;
-    doc.defaultView.CSS.highlights.set('type-_', selection);
+    doc.defaultView.CSS.highlights.set('msh-type-_', selection);
     return {selection, highlights: new Map()};
   };
 
@@ -678,9 +681,11 @@
     const wires = new Map(); // doc -> {doc, view, handler} scroll wiring
 
     // the registry name of a style key; type keys are their bare letter
-    // but are named 'type-x' in the CSS registry, fg/deco keys carry
-    // their full name
-    const hname = key => key.length === 1 ? 'type-' + key : key;
+    // but are named 'msh-type-x' in the CSS registry, fg/deco keys
+    // carry their full name behind the same 'msh-' prefix (the prefix
+    // keeps every name extension-owned, so the page's own highlights
+    // in the shared registry can never collide with them)
+    const hname = key => 'msh-' + (key.length === 1 ? 'type-' + key : key);
 
     /* the only writer of a document's style registries: the window's
        descriptors are grouped by style and registered in one wholesale
@@ -1025,7 +1030,7 @@
        selection is a single-range repaint for the engine with no
        highlight registry change, which keeps the per-navigation cost
        independent of the registered match count) or through the
-       dedicated type-_ registry (fallback). the real selection lives
+       dedicated msh-type-_ registry (fallback). the real selection lives
        per window; when the active match moves to another document, the
        previous window's selection is removed */
     let activeDoc = null;

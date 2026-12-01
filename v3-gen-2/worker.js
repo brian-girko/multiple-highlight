@@ -132,11 +132,12 @@ chrome.commands.onCommand.addListener(async command => {
             }
           };
           walk(window);
-          // clear only the extension-owned registries; the website may
-          // keep its own highlights in the same registry API
-          const names = ['type-_', 'deco-u', 'deco-b'];
+          // clear only the extension-owned registries; every name
+          // carries the 'msh-' prefix, so the website's own highlights
+          // in the same registry API can never match them
+          const names = ['msh-type-_', 'msh-deco-u', 'msh-deco-b'];
           for (const ch of 'abcdefghij') {
-            names.push('type-' + ch, 'fg-' + ch);
+            names.push('msh-type-' + ch, 'msh-fg-' + ch);
           }
           for (const win of wins) {
             try {

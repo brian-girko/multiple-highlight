@@ -61,67 +61,80 @@ const utils = {
     }
     return r[0].result || null;
   },
+  /* the internal highlight-registry names carry the 'msh-' prefix so
+     they can never collide with page-owned highlights: the registry is
+     one global string-keyed map per document, shared by the page and
+     every script in it, and generic names like 'type-a' would let
+     setup and painting overwrite or delete the page's own highlights.
+     custom CSS keeps the documented public names (::highlight(type-a)
+     ...) and is rewritten to the internal ones right before insertion */
+  namespace(css) {
+    return css.replace(/::highlight\(\s*(type-|fg-|deco-)/gi,
+      (m, prefix) => '::highlight(msh-' + prefix);
+  },
   /* the injected stylesheet rebuilt from the current preferences;
      highlight pseudo-elements only accept background-color, not the
      background shorthand */
   css() {
     const {colors} = utils.prefs;
     let code = `
-      ::highlight(type-a) {
+      ::highlight(msh-type-a) {
         color: ${colors.a[0]};
         background-color: ${colors.a[1]};
       }
-      ::highlight(type-b) {
+      ::highlight(msh-type-b) {
         color: ${colors.b[0]};
         background-color: ${colors.b[1]};
       }
-      ::highlight(type-c) {
+      ::highlight(msh-type-c) {
         color: ${colors.c[0]};
         background-color: ${colors.c[1]};
       }
-      ::highlight(type-d) {
+      ::highlight(msh-type-d) {
         color: ${colors.d[0]};
         background-color: ${colors.d[1]};
       }
-      ::highlight(type-e) {
+      ::highlight(msh-type-e) {
         color: ${colors.e[0]};
         background-color: ${colors.e[1]};
       }
-      ::highlight(type-f) {
+      ::highlight(msh-type-f) {
         color: ${colors.f[0]};
         background-color: ${colors.f[1]};
       }
-      ::highlight(type-g) {
+      ::highlight(msh-type-g) {
         color: ${colors.g[0]};
         background-color: ${colors.g[1]};
       }
-      ::highlight(type-h) {
+      ::highlight(msh-type-h) {
         color: ${colors.h[0]};
         background-color: ${colors.h[1]};
       }
-      ::highlight(type-i) {
+      ::highlight(msh-type-i) {
         color: ${colors.i[0]};
         background-color: ${colors.i[1]};
       }
-      ::highlight(type-j) {
+      ::highlight(msh-type-j) {
         color: ${colors.j[0]};
         background-color: ${colors.j[1]};
       }`;
     // the active mark is styled either through the real document
     // selection (native-selection; the fastest navigation path since a
-    // selection move needs no highlight registry change) or through the
-    // dedicated type-_ registry. the native selection is deliberately
-    // left unstyled: ::selection cannot be scoped to the extension's
-    // own selection, so a rule for it would restyle every selection on
-    // the page and override the page's own selection styling; it keeps
-    // the UA default appearance and custom CSS may still target
-    // ::selection itself. in registry mode no-active-rule skips the
-    // default rule so custom CSS can style ::highlight(type-_) instead;
-    // an unstyled custom highlight paints nothing per the highlight spec
+    // selection move needs no highlight registry change) or through
+    // the dedicated msh-type-_ registry. the native selection is
+    // deliberately left unstyled: ::selection cannot be scoped to the
+    // extension's own selection, so a rule for it would restyle every
+    // selection on the page and override the page's own selection
+    // styling; it keeps the UA default appearance and custom CSS may
+    // still target ::selection itself. in registry mode no-active-rule
+    // skips the default rule so custom CSS can style the active mark
+    // instead (written with the public ::highlight(type-_) name and
+    // rewritten to msh-type-_ by namespace()); an unstyled custom
+    // highlight paints nothing per the highlight spec
     if (utils.prefs['native-selection'] !== true &&
       utils.prefs['no-active-rule'] !== true) {
       code += `
-      ::highlight(type-_) {
+      ::highlight(msh-type-_) {
         color: ${colors._[0]};
         background-color: ${colors._[1]};
       }`;
@@ -133,21 +146,21 @@ const utils = {
     for (const [key, [color]] of Object.entries(colors)) {
       if (key !== '_') {
         code += `
-      ::highlight(fg-${key}) {
+      ::highlight(msh-fg-${key}) {
         color: ${color};
         background-color: transparent;
       }`;
       }
     }
     code += `
-      ::highlight(deco-u) {
+      ::highlight(msh-deco-u) {
         text-decoration: underline;
       }
-      ::highlight(deco-b) {
+      ::highlight(msh-deco-b) {
         -webkit-text-stroke-width: 0.5px;
         -webkit-text-stroke-color: currentcolor;
       }`;
-    code += utils.prefs['custom-css'];
+    code += utils.namespace(utils.prefs['custom-css']);
     return code;
   },
   /* helper injection and CSS synchronization are independent concerns:
