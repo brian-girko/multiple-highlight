@@ -4,6 +4,8 @@ const separator = document.getElementById('separator');
 const stat = document.getElementById('stat');
 const forward = document.getElementById('forward');
 const backward = document.getElementById('backward');
+const first = document.getElementById('first');
+const last = document.getElementById('last');
 
 let tab;
 
@@ -108,7 +110,8 @@ chrome.storage.local.get(prefs).then(async ps => {
       else {
         stat.textContent = '0/0';
       }
-      backward.disabled = forward.disabled = [0, 1].indexOf(request.total) !== -1;
+      backward.disabled = forward.disabled = first.disabled = last.disabled =
+        [0, 1].indexOf(request.total) !== -1;
     };
 
     const r = await chrome.scripting.executeScript({
@@ -162,7 +165,7 @@ chrome.storage.local.get(prefs).then(async ps => {
         stat.total = 0;
         stat.dataset.clean = request.clean === '';
         stat.textContent = request.clean || '0/0';
-        backward.disabled = forward.disabled = true;
+        backward.disabled = forward.disabled = first.disabled = last.disabled = true;
         warns.text = '';
         warns.count = 0;
       }
@@ -193,6 +196,8 @@ chrome.storage.local.get(prefs).then(async ps => {
         });
         forward.disabled = true;
         backward.disabled = true;
+        first.disabled = true;
+        last.disabled = true;
         // save to history
         if (prefs['history-enabled']) {
           prefs['history-cache'][ckey] = {
@@ -207,7 +212,19 @@ chrome.storage.local.get(prefs).then(async ps => {
     search.addEventListener('input', input);
     // navigate
     search.addEventListener('keydown', e => {
-      if (e.key.toLowerCase() === prefs.navigation && e.shiftKey) {
+      // the ctrl combos are checked before the plain navigation key so
+      // Ctrl + Enter does not fall through to the forward step
+      if (e.key.toLowerCase() === prefs.navigation && e.ctrlKey && e.shiftKey) {
+        e.preventDefault();
+        flushHistory();
+        last.click();
+      }
+      else if (e.key.toLowerCase() === prefs.navigation && e.ctrlKey) {
+        e.preventDefault();
+        flushHistory();
+        first.click();
+      }
+      else if (e.key.toLowerCase() === prefs.navigation && e.shiftKey) {
         e.preventDefault();
         flushHistory();
         backward.click();
@@ -251,6 +268,36 @@ chrome.storage.local.get(prefs).then(async ps => {
       port.postMessage({
         method: 'navigate',
         type: 'forward',
+        prefs: {
+          'min-length': prefs['min-length'],
+          'auto-refresh': prefs['auto-refresh'],
+          'native-selection': prefs['native-selection'],
+          'scroll-into-view': prefs['scroll-into-view'],
+          'keyword-colors': prefs['keyword-colors']
+        }
+      });
+    });
+    first.addEventListener('click', () => {
+      datalist();
+      flushHistory();
+      port.postMessage({
+        method: 'navigate',
+        type: 'first',
+        prefs: {
+          'min-length': prefs['min-length'],
+          'auto-refresh': prefs['auto-refresh'],
+          'native-selection': prefs['native-selection'],
+          'scroll-into-view': prefs['scroll-into-view'],
+          'keyword-colors': prefs['keyword-colors']
+        }
+      });
+    });
+    last.addEventListener('click', () => {
+      datalist();
+      flushHistory();
+      port.postMessage({
+        method: 'navigate',
+        type: 'last',
         prefs: {
           'min-length': prefs['min-length'],
           'auto-refresh': prefs['auto-refresh'],

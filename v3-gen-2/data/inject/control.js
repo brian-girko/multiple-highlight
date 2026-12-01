@@ -1857,6 +1857,16 @@
           postStat();
           return;
         }
+        /* jump to an end; the position is explicit, so unlike the step
+           navigation it neither walks from nor validates the
+           remembered offset (activate() re-records the identity, so
+           the jump survives a re-injection like any navigation) */
+        if (request.type === 'first' || request.type === 'last') {
+          self.gyhJud.offset = request.type === 'first' ? 0 : total - 1;
+          activate(true, request.prefs, false);
+          postStat();
+          return;
+        }
         // validate the position before stepping: a rebuilt list (fresh
         // search or auto-refresh) may have shifted the indices; from an
         // invalid position navigation restarts at the first match
@@ -1882,7 +1892,12 @@
        even when the history is disabled (the popup then has no query
        of its own). the commit re-anchors the remembered active match
        through activate() and reports the live counters through the
-       regular stat message. the last check gives a search request
+       regular stat message. the rebuild scrolls on purpose: a reopen
+       means navigation is being resumed, so the remembered active
+       match is brought back into view even when the user scrolled
+       away from it in the meantime (v2 could skip this because its
+       DOM marks survived the close; a reopen there was a pure stat
+       read with no search). the last check gives a search request
        that raced this connection precedence over the stash */
     if (last === null && self.gyhJud.last) {
       runSearch(self.gyhJud.last, true);

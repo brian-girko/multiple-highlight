@@ -39,17 +39,23 @@ input[type=button]:not(:disabled):hover {
 }
 #tools {
   display: grid;
-  grid-template-columns: 1fr min-content min-content min-content min-content;
+  grid-template-columns: 1fr min-content min-content min-content min-content min-content min-content;
   grid-gap: 2px;
   white-space: nowrap;
   align-items: center;
   margin: 2px 5px;
+}
+#first {
+  background: url('img/first.svg') no-repeat center center;
 }
 #backward {
   background: url('img/previous.svg') no-repeat center center;
 }
 #forward {
   background: url('img/next.svg') no-repeat center center;
+}
+#last {
+  background: url('img/last.svg') no-repeat center center;
 }
 #close {
   background: url('img/close.svg') no-repeat center center;
