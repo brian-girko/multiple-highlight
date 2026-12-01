@@ -1676,6 +1676,10 @@
         // nothing is searchable while the query had keywords; report as
         // a hard error. an empty query keeps the old silent 0/0 behavior
         if (matchers.length === 0 && warns.length) {
+          // the native selection of the previous active match is not a
+          // registry and clearDoc does not touch it; drop it first so
+          // an invalid query cannot leave old text selected
+          clearSelections();
           // an invalid query removes the previous result right away
           for (const doc of docs) {
             clearDoc(doc);

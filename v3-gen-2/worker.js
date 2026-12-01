@@ -94,12 +94,19 @@ chrome.commands.onCommand.addListener(async command => {
     });
     if (tabs.length) {
       const [tab] = tabs;
+      // the native active match is the real document selection; only
+      // with that pref is the selection extension-owned. the default
+      // mirrors the popup's (utils.prefs) so an unset storage entry
+      // still matches what the controller does
+      const prefs = await chrome.storage.local.get({'native-selection': true});
+      const native = prefs['native-selection'] === true;
       await chrome.scripting.executeScript({
         target: {
           tabId: tab.id
         },
         injectImmediately: true,
-        func: () => {
+        args: [native],
+        func: native => {
           // collect this document plus all accessible (same-origin)
           // subframes, at any depth
           const wins = [window];
@@ -125,6 +132,12 @@ chrome.commands.onCommand.addListener(async command => {
             try {
               for (const name of names) {
                 win.CSS.highlights.get(name)?.clear();
+              }
+              // the controller may have activated a match in any frame;
+              // without the flag the selection belongs to the user and
+              // must survive the removal
+              if (native) {
+                win.getSelection()?.removeAllRanges();
               }
             }
             catch (e) {}
