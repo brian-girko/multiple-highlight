@@ -94,6 +94,16 @@ chrome.commands.onCommand.addListener(async command => {
     });
     if (tabs.length) {
       const [tab] = tabs;
+      // a connected controller keeps its search state (last, docRanges,
+      // total) in memory and would repaint the registries on the next
+      // navigation or auto-refresh; tear the live controllers down
+      // first. a message instead of a port: connecting would spawn a
+      // fresh controller that rebuilds the removed search from the
+      // stash. no listener means nothing is connected and the wipe
+      // below runs alone
+      await chrome.tabs.sendMessage(tab.id, {
+        method: 'remove'
+      }).catch(() => {});
       // the native active match is the real document selection; only
       // with that pref is the selection extension-owned. the default
       // mirrors the popup's (utils.prefs) so an unset storage entry
@@ -142,11 +152,19 @@ chrome.commands.onCommand.addListener(async command => {
             }
             catch (e) {}
           }
-          // reset the navigation state
-          self.gyhJud = {
-            offset: 0,
-            match: ''
-          };
+          // an orphaned matcher worker (its controller is gone) must
+          // not outlive the removal; a live controller terminated its
+          // own in the remove handler
+          self.gyhJud.rxWorker?.terminate();
+          self.gyhJud.rxWorker = null;
+          // reset the navigation state field-wise; replacing the
+          // object would drop the rxWorker handle before a later
+          // re-injection can terminate the worker it points at
+          self.gyhJud.offset = 0;
+          delete self.gyhJud.match;
+          delete self.gyhJud.occ;
+          self.gyhJud.total = 0;
+          delete self.gyhJud.last;
         }
       });
     }

@@ -1105,6 +1105,57 @@
       activeNative = false;
       document.removeEventListener('visibilitychange', onVisibility);
       chrome.runtime.onConnect.removeListener(connect);
+      controllers.delete(remove);
+    };
+
+    /* remove_highlight (worker.js): wipe every trace of the current
+       search but keep the controller and its port alive, so a popup
+       that stays open can search again without a re-injection. the
+       internal lists and the shared stash are cleared together —
+       leaving either behind lets a navigation, an auto-refresh or the
+       keyboard shortcut repaint or restore the removed search */
+    const remove = () => {
+      searchId += 1; // an in-flight search aborts before its commit
+      busy = false;
+      // resolve an in-flight worker request; its scan re-reads the
+      // token above and abandons itself
+      if (rxActive) {
+        rxActive('abort');
+      }
+      // retire the matcher worker together with the search that owned
+      // it; the next search respawns one lazily
+      rxWorker?.terminate();
+      rxSetWorker(null);
+      // a pending auto-refresh of the removed search must not run
+      for (const id of timers.values()) {
+        clearTimeout(id);
+      }
+      timers.clear();
+      // evict documents whose frame navigated away first; their
+      // windows are gone and touching them would throw
+      refreshDocs();
+      for (const doc of docs) {
+        clearDoc(doc);
+        // the native selection of the active match is not a registry
+        if (doc === activeDoc && activeNative) {
+          doc.defaultView?.getSelection()?.removeAllRanges();
+        }
+      }
+      docRanges.clear();
+      docTexts.clear();
+      docStart.clear();
+      total = 0;
+      last = null;
+      activeDoc = null;
+      activeNative = false;
+      // reset the stash field-wise; replacing the object would drop
+      // the rxWorker handle that a later re-injection terminates
+      self.gyhJud.offset = 0;
+      delete self.gyhJud.match;
+      delete self.gyhJud.occ;
+      self.gyhJud.total = 0;
+      delete self.gyhJud.last;
+      postStat(); // a popup that stays open shows 0/0
     };
 
     // build the per-keyword matchers; they do not depend on the
@@ -1903,7 +1954,21 @@
       runSearch(self.gyhJud.last, true);
     }
     port.onDisconnect.addListener(disconnect);
+    controllers.add(remove);
   };
+  /* the live controllers of this injection; the background's
+     remove_highlight tears each of them down through a runtime
+     message. a port cannot be used: connecting would spawn a fresh
+     controller that rebuilds the removed search from the stash */
+  const controllers = new Set();
+  const onRemove = request => {
+    if (request?.method === 'remove') {
+      for (const remove of [...controllers]) {
+        remove();
+      }
+    }
+  };
+  chrome.runtime.onMessage.addListener(onRemove);
   chrome.runtime.onConnect.addListener(connect);
 }
 
