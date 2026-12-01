@@ -12,6 +12,8 @@ const prefs = {
   'history-mode': 'url',
   'no-active-rule': false,
   'native-selection': true,
+  'selection-anchor': true,
+  'center-anchor': true,
   'colors': {
     'a': ['#666666', '#ffff00'],
     'b': ['#666666', '#ffc501'],
@@ -39,6 +41,8 @@ chrome.storage.local.get(prefs).then(prefs => {
   document.getElementById('history-mode').value = prefs['history-mode'];
   document.getElementById('no-active-rule').checked = prefs['no-active-rule'];
   document.getElementById('native-selection').checked = prefs['native-selection'];
+  document.getElementById('selection-anchor').checked = prefs['selection-anchor'];
+  document.getElementById('center-anchor').checked = prefs['center-anchor'];
   for (const [key, [c, b]] of Object.entries(prefs.colors)) {
     document.querySelector(`#${key} td:nth-child(2) input`).value = c;
     document.querySelector(`#${key} td:nth-child(3) input`).value = b;
@@ -57,6 +61,8 @@ document.getElementById('save').addEventListener('click', () => chrome.storage.l
   'history-mode': document.getElementById('history-mode').value,
   'no-active-rule': document.getElementById('no-active-rule').checked,
   'native-selection': document.getElementById('native-selection').checked,
+  'selection-anchor': document.getElementById('selection-anchor').checked,
+  'center-anchor': document.getElementById('center-anchor').checked,
   'colors': Object.keys(prefs.colors).reduce((p, key) => {
     p[key] = [
       document.querySelector(`#${key} td:nth-child(2) input`).value,

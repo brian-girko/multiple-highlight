@@ -15,15 +15,16 @@
   self.gyhJud.rxWorker?.terminate();
   self.gyhJud.rxWorker = null;
 
-  const scrollRangeIntoViewIfNeeded = (range, prefs) => {
-    const rect = range.getBoundingClientRect();
-    // find the top and left offsets of the document that this range
-    // belongs to; getBoundingClientRect is viewport-relative, so the
-    // frame rects are exactly the missing per-axis offsets
+  /* the left and top offsets of one window's viewport within the top
+     window; getBoundingClientRect is viewport-relative, so the
+     accumulated ancestor frame rects are exactly the missing per-axis
+     offsets. every document the controller reaches sits in a fully
+     same-origin ancestor chain up to the top, so the walk never stops
+     at a cross-origin boundary */
+  const frameOffset = win => {
     let top = 0;
     let left = 0;
     try {
-      let win = range.startContainer.ownerDocument?.defaultView || window;
       while (win && win !== win.parent) {
         const parentDoc = win.parent.document;
         const iframes = parentDoc.querySelectorAll('frame,iframe');
@@ -44,6 +45,13 @@
       }
     }
     catch (e) {}
+    return {top, left};
+  };
+
+  const scrollRangeIntoViewIfNeeded = (range, prefs) => {
+    const rect = range.getBoundingClientRect();
+    const {top, left} = frameOffset(
+      range.startContainer.ownerDocument?.defaultView || window);
 
     const isInViewport = (
       rect.top + top >= 0 &&
@@ -1543,6 +1551,137 @@
       self.gyhJud.occ = item.occ;
     };
 
+    /* whether two ranges bracket the same text boundaries; used to
+       tell a user selection apart from the extension's own one */
+    const sameRange = (a, b) =>
+      a.startContainer === b.startContainer && a.startOffset === b.startOffset &&
+      a.endContainer === b.endContainer && a.endOffset === b.endOffset;
+
+    /* the user selection that anchors the initial active match of a
+       search: the first document (flat order) holding a real
+       (non-collapsed) selection. in native mode the active match is
+       the document selection, so its remembered identity is used to
+       skip it — a selection that differs from it belongs to the user
+       even while the highlights are up. before the lists of a fresh
+       controller are rebuilt, locate() has nothing to resolve and the
+       active-match selection anchors on its own position, which is
+       where the restore is headed anyway. returns null when the
+       preference is off or the page holds no user selection; the rect
+       is viewport-relative to the selection's own document, the same
+       space the match rects of that document are measured in */
+    const captureAnchor = prefs => {
+      if (prefs['selection-anchor'] === false) {
+        return null;
+      }
+      for (const doc of docs) {
+        const selection = doc.defaultView?.getSelection();
+        if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+          continue;
+        }
+        const range = selection.getRangeAt(0);
+        const located = locate(self.gyhJud.offset);
+        if (located && located.doc === doc &&
+            sameMatch(located.item) && sameRange(located.item.r, range)) {
+          continue; // the extension's own active match, not a user selection
+        }
+        return {doc, rect: range.getBoundingClientRect()};
+      }
+      return null;
+    };
+
+    /* the descriptor of one document whose range is geometrically
+       closest to the anchor rect. the flat order is spatially
+       monotonic (rect tops increase with the index, the same
+       assumption the window band searches make), so the candidates sit
+       around the binary-searched insertion point of the anchor's top;
+       a bounded neighborhood scan keeps the forced-layout reads at
+       O(log n + k). the distance is the per-axis gap between the rects
+       (0 when they overlap) combined as a squared euclidean measure;
+       ties resolve to the lower flat index, so a match inside the
+       selection wins over the ones following it. returns {index, score}
+       with a -1 index when the document holds no matches; the score
+       lets a caller compare the bests of several documents */
+    const closestTo = (list, rect) => {
+      let lo = 0;
+      let hi = list.length - 1;
+      let at = -1; // last index whose range starts above the anchor top
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        if (list[mid].r.getBoundingClientRect().top < rect.top) {
+          at = mid;
+          lo = mid + 1;
+        }
+        else {
+          hi = mid - 1;
+        }
+      }
+      const score = r => {
+        const b = r.getBoundingClientRect();
+        const gx = Math.max(0, Math.max(rect.left - b.right,
+          b.left - rect.right));
+        const gy = Math.max(0, Math.max(rect.top - b.bottom,
+          b.top - rect.bottom));
+        return gx * gx + gy * gy;
+      };
+      const N = 16; // candidates probed on each side of the insertion point
+      let best = -1;
+      let bestScore = Infinity;
+      const from = Math.max(0, at - N + 1);
+      const to = Math.min(list.length, at + N + 1);
+      for (let i = from; i < to; i += 1) {
+        const s = score(list[i].r);
+        if (s < bestScore) {
+          bestScore = s;
+          best = i;
+        }
+      }
+      return {index: best, score: bestScore};
+    };
+
+    /* the remembered active match still exists in the lists about to
+       be committed; when it does, the activate() identity check keeps
+       the position and the center fallback must not displace it. a
+       fresh page (no remembered match), a changed query and shifted
+       content all fail this test — exactly the cases where activate()
+       would fall back to the first match. evaluated at commit time
+       against the new lists */
+    const rememberedValid = () => self.gyhJud.offset < total &&
+      sameMatch(locate(self.gyhJud.offset)?.item);
+
+    /* the virtual anchor of the viewport center: a zero-size rect at
+       the center of the top window's viewport, transformed into the
+       coordinate space of every document (the match rects are
+       viewport-relative to their own document). every document with
+       matches is scored and the global minimum wins, so a match in a
+       visible iframe near the center beats a farther top-document
+       match and frames away from the center never win. returns
+       {doc, index} or null when no document holds matches */
+    const centerAnchor = () => {
+      const cx = (window.innerWidth || 0) / 2;
+      const cy = (window.innerHeight || 0) / 2;
+      let best = null;
+      let bestScore = Infinity;
+      for (const doc of docs) {
+        const list = docRanges.get(doc) || [];
+        if (list.length === 0 || !doc.defaultView) {
+          continue;
+        }
+        const {top, left} = frameOffset(doc.defaultView);
+        const rect = {
+          top: cy - top,
+          bottom: cy - top,
+          left: cx - left,
+          right: cx - left
+        };
+        const {index, score} = closestTo(list, rect);
+        if (index !== -1 && score < bestScore) {
+          bestScore = score;
+          best = {doc, index};
+        }
+      }
+      return best;
+    };
+
     /* activate the match at self.gyhJud.offset; validate compares the
        remembered (text, occurrence) identity with the descriptor at
        the offset so a rebuilt list (fresh search) cannot point at an
@@ -1711,6 +1850,11 @@
         // adopt new and evict navigated-away frames before matching
         refreshDocs();
 
+        /* a user selection on the page anchors the initial active
+           match on the match closest to it; captured before the commit
+           for the current selections (see captureAnchor) */
+        const anchor = captureAnchor(request.prefs);
+
         // extract keywords
         const {keywords, ignored} = parse(request);
 
@@ -1807,8 +1951,38 @@
         }
         recalculate();
 
-        // activate
-        activate(scroll, request.prefs);
+        /* a captured user selection moves the initial active match to
+           the match closest to it. without a selection, and only when
+           the remembered active match does not survive the commit
+           (activate() would reset it to the first match), the match
+           closest to the center of the view anchors instead. the
+           identity check of activate() is skipped for both: the
+           remembered match belongs to the previous search and would
+           reset the offset to 0, like the first/last jump. the nearest
+           match is normally already inside the viewport, so the
+           activation scroll is a no-op there */
+        const local = anchor ? closestTo(docRanges.get(anchor.doc) || [],
+          anchor.rect) : null;
+        if (local !== null && local.index !== -1) {
+          self.gyhJud.offset = docStart.get(anchor.doc) + local.index;
+          activate(scroll, request.prefs, false);
+        }
+        else if (anchor === null && request.prefs['center-anchor'] !== false &&
+            rememberedValid() === false) {
+          const center = centerAnchor();
+          if (center) {
+            self.gyhJud.offset = docStart.get(center.doc) + center.index;
+            activate(scroll, request.prefs, false);
+          }
+          else {
+            // activate
+            activate(scroll, request.prefs);
+          }
+        }
+        else {
+          // activate
+          activate(scroll, request.prefs);
+        }
         // stash the search for a re-injected controller: a reopened
         // popup or the keyboard shortcut rebuilds it from here when
         // the history is disabled and holds no copy of its own. an

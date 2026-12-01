@@ -34,6 +34,10 @@
     <label for="no-active-rule"> Do not style active mark (I'll do my own in the custom style section) (page refresh required)</label>
     <input type="checkbox" id="native-selection">
     <label for="native-selection"> Use the native text selection for the active mark (fastest next/previous navigation on pages with very many matches; each navigation replaces the current selection, which keeps the browser's default selection appearance) (page refresh required)</label>
+    <input type="checkbox" id="selection-anchor">
+    <label for="selection-anchor"> Start with the match closest to the current selection (a new search activates the nearest match instead of jumping to the first one, so the page does not scroll away from the selection)</label>
+    <input type="checkbox" id="center-anchor">
+    <label for="center-anchor"> Without a selection, start with the match closest to the center of the view (a fresh or changed search activates the nearest match to the current scroll position instead of the first match)</label>
   </div>
   <table width="100%" class="colors">
     <colgroup>

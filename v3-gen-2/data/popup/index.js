@@ -189,6 +189,8 @@ chrome.storage.local.get(prefs).then(async ps => {
             'min-length': prefs['min-length'],
             'auto-refresh': prefs['auto-refresh'],
             'native-selection': prefs['native-selection'],
+            'selection-anchor': prefs['selection-anchor'],
+            'center-anchor': prefs['center-anchor'],
             'scroll-into-view': prefs['scroll-into-view'],
             'keyword-colors': prefs['keyword-colors']
           },
@@ -243,6 +245,8 @@ chrome.storage.local.get(prefs).then(async ps => {
         'min-length': prefs['min-length'],
         'auto-refresh': prefs['auto-refresh'],
         'native-selection': prefs['native-selection'],
+        'selection-anchor': prefs['selection-anchor'],
+        'center-anchor': prefs['center-anchor'],
         'scroll-into-view': prefs['scroll-into-view'],
         'keyword-colors': prefs['keyword-colors']
       }

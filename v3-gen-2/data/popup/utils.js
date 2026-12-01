@@ -10,6 +10,14 @@ const utils = {
     'persistent': false,
     'auto-refresh': false,
     'native-selection': true,
+    /* a real (non-collapsed) user selection on the page anchors the
+       initial active match of a search on the match closest to it, so
+       the view does not jump to the first match */
+    'selection-anchor': true,
+    /* without a selection, and only when the remembered active match
+       is gone (a fresh or changed query), the match closest to the
+       center of the current view anchors instead of the first match */
+    'center-anchor': true,
     'clean-on-esc': true,
     'close-on-esc': true,
     'datalist-enabled': true,
