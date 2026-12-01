@@ -110,21 +110,16 @@ const utils = {
     // the active mark is styled either through the real document
     // selection (native-selection; the fastest navigation path since a
     // selection move needs no highlight registry change) or through the
-    // dedicated type-_ registry. no-active-rule skips the default rule
-    // in both modes so custom CSS can style ::selection or
-    // ::highlight(type-_) instead; an unstyled native selection still
-    // paints with the default selection appearance, unlike an unstyled
-    // custom highlight which paints nothing per the highlight spec
-    if (utils.prefs['native-selection'] === true) {
-      if (utils.prefs['no-active-rule'] !== true) {
-        code += `
-      ::selection {
-        color: ${colors._[0]};
-        background-color: ${colors._[1]};
-      }`;
-      }
-    }
-    else if (utils.prefs['no-active-rule'] !== true) {
+    // dedicated type-_ registry. the native selection is deliberately
+    // left unstyled: ::selection cannot be scoped to the extension's
+    // own selection, so a rule for it would restyle every selection on
+    // the page and override the page's own selection styling; it keeps
+    // the UA default appearance and custom CSS may still target
+    // ::selection itself. in registry mode no-active-rule skips the
+    // default rule so custom CSS can style ::highlight(type-_) instead;
+    // an unstyled custom highlight paints nothing per the highlight spec
+    if (utils.prefs['native-selection'] !== true &&
+      utils.prefs['no-active-rule'] !== true) {
       code += `
       ::highlight(type-_) {
         color: ${colors._[0]};
