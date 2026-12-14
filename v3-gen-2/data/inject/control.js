@@ -867,7 +867,15 @@
     const fitWindow = doc => {
       const list = docRanges.get(doc) || [];
       const view = doc.defaultView;
-      if (list.length === 0 || !view) {
+      if (list.length === 0) {
+        // a zero-match search must drop the previous query's paint; an
+        // early return would leave the old registry entries visible
+        if (view) {
+          clearDoc(doc);
+        }
+        return;
+      }
+      if (!view) {
         return;
       }
       if (list.length <= WIN_FULL) {
@@ -1943,6 +1951,11 @@
         docRanges.clear();
         docTexts.clear();
         docStart.clear();
+        // the registered windows describe the previous search's lists;
+        // keeping them lets the fit below skip the repaint whenever the
+        // new query derives an identical window (extending a prefix:
+        // thi -> this) and the previous paint stays on the page
+        wins.clear();
         for (const doc of docs) {
           const {list, texts} = lists.get(doc);
           docRanges.set(doc, list);

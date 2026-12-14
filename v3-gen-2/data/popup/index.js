@@ -176,65 +176,101 @@ chrome.storage.local.get(prefs).then(async ps => {
       });
     }
 
-    const input = e => {
-      clearTimeout(input.id);
-      input.id = setTimeout(query => {
-        port.postMessage({
-          method: 'search',
-          query,
-          separator: separator.value,
-          // only the values the content script reads; history cache,
-          // colors, custom CSS and the like stay sender-side
-          prefs: {
-            'min-length': prefs['min-length'],
-            'auto-refresh': prefs['auto-refresh'],
-            'native-selection': prefs['native-selection'],
-            'selection-anchor': prefs['selection-anchor'],
-            'center-anchor': prefs['center-anchor'],
-            'scroll-into-view': prefs['scroll-into-view'],
-            'keyword-colors': prefs['keyword-colors']
-          },
-          origin: 'popup'
-        });
+    /* post one search for the popup's current text; shared by the
+       debounced input handler and the navigation-key flush. a typed
+       search pauses navigation while it computes (the stat reply of the
+       commit re-enables the buttons); a flushed one does not, so the
+       navigation key right after it still reaches the controller */
+    const postSearch = (query, compute = true) => {
+      // the typing window closes with this commit
+      input.since = 0;
+      input.id = 0;
+      // in-flight feedback; the commit's stat reply replaces it
+      stat.textContent = '…';
+      port.postMessage({
+        method: 'search',
+        query,
+        separator: separator.value,
+        // only the values the content script reads; history cache,
+        // colors, custom CSS and the like stay sender-side
+        prefs: {
+          'min-length': prefs['min-length'],
+          'auto-refresh': prefs['auto-refresh'],
+          'native-selection': prefs['native-selection'],
+          'selection-anchor': prefs['selection-anchor'],
+          'center-anchor': prefs['center-anchor'],
+          'scroll-into-view': prefs['scroll-into-view'],
+          'keyword-colors': prefs['keyword-colors']
+        },
+        origin: 'popup'
+      });
+      if (compute) {
         forward.disabled = true;
         backward.disabled = true;
         first.disabled = true;
         last.disabled = true;
-        // save to history
-        if (prefs['history-enabled']) {
-          prefs['history-cache'][ckey] = {
-            query,
-            now: Date.now()
-          };
-          // expiry pruning happens at the commit points (flushHistory)
-          saveHistory();
-        }
-      }, 300, e.target.value);
+      }
+      // save to history
+      if (prefs['history-enabled']) {
+        prefs['history-cache'][ckey] = {
+          query,
+          now: Date.now()
+        };
+        // expiry pruning happens at the commit points (flushHistory)
+        saveHistory();
+      }
     };
+    // idle delay and the staleness bound of the typing window
+    const DEBOUNCE = 120;
+    const MAX_WAIT = 400;
+    const input = e => {
+      const now = Date.now();
+      // the max-wait window opens with the first un-flushed keystroke
+      if (input.since === 0) {
+        input.since = now;
+      }
+      clearTimeout(input.id);
+      // fire after the idle delay, or earlier once continuous typing
+      // approaches the max-wait, so fast typing still progresses the
+      // results instead of holding them until the word is complete
+      input.id = setTimeout(postSearch, Math.min(DEBOUNCE,
+        Math.max(0, MAX_WAIT - (now - input.since))), search.value);
+    };
+    input.since = 0;
     search.addEventListener('input', input);
+    // a navigation key posts the pending search right away so the step
+    // acts on the fully typed word, never on the stale previous query
+    const flushSearch = () => {
+      if (input.id) {
+        clearTimeout(input.id);
+        postSearch(search.value, false);
+      }
+    };
     // navigate
     search.addEventListener('keydown', e => {
+      if (e.key.toLowerCase() === prefs.navigation) {
+        flushSearch();
+      }
       // the ctrl combos are checked before the plain navigation key so
-      // Ctrl + Enter does not fall through to the forward step
+      // Ctrl + Enter does not fall through to the forward step. the
+      // step posts directly instead of clicking a button: the buttons
+      // are disabled while a search computes and a disabled button
+      // swallows click(), which used to turn Enter into a dead key
       if (e.key.toLowerCase() === prefs.navigation && e.ctrlKey && e.shiftKey) {
         e.preventDefault();
-        flushHistory();
-        last.click();
+        navigate('last');
       }
       else if (e.key.toLowerCase() === prefs.navigation && e.ctrlKey) {
         e.preventDefault();
-        flushHistory();
-        first.click();
+        navigate('first');
       }
       else if (e.key.toLowerCase() === prefs.navigation && e.shiftKey) {
         e.preventDefault();
-        flushHistory();
-        backward.click();
+        navigate('backward');
       }
       else if (e.key.toLowerCase() === prefs.navigation) {
         e.preventDefault();
-        flushHistory();
-        forward.click();
+        navigate('forward');
       }
     });
     separator.addEventListener('change', () => port.postMessage({
@@ -251,12 +287,13 @@ chrome.storage.local.get(prefs).then(async ps => {
         'keyword-colors': prefs['keyword-colors']
       }
     }));
-    backward.addEventListener('click', () => {
+    // one navigate payload for the buttons and the navigation keys
+    const navigate = type => {
       datalist();
       flushHistory();
       port.postMessage({
         method: 'navigate',
-        type: 'backward',
+        type,
         prefs: {
           'min-length': prefs['min-length'],
           'auto-refresh': prefs['auto-refresh'],
@@ -265,52 +302,11 @@ chrome.storage.local.get(prefs).then(async ps => {
           'keyword-colors': prefs['keyword-colors']
         }
       });
-    });
-    forward.addEventListener('click', () => {
-      datalist();
-      flushHistory();
-      port.postMessage({
-        method: 'navigate',
-        type: 'forward',
-        prefs: {
-          'min-length': prefs['min-length'],
-          'auto-refresh': prefs['auto-refresh'],
-          'native-selection': prefs['native-selection'],
-          'scroll-into-view': prefs['scroll-into-view'],
-          'keyword-colors': prefs['keyword-colors']
-        }
-      });
-    });
-    first.addEventListener('click', () => {
-      datalist();
-      flushHistory();
-      port.postMessage({
-        method: 'navigate',
-        type: 'first',
-        prefs: {
-          'min-length': prefs['min-length'],
-          'auto-refresh': prefs['auto-refresh'],
-          'native-selection': prefs['native-selection'],
-          'scroll-into-view': prefs['scroll-into-view'],
-          'keyword-colors': prefs['keyword-colors']
-        }
-      });
-    });
-    last.addEventListener('click', () => {
-      datalist();
-      flushHistory();
-      port.postMessage({
-        method: 'navigate',
-        type: 'last',
-        prefs: {
-          'min-length': prefs['min-length'],
-          'auto-refresh': prefs['auto-refresh'],
-          'native-selection': prefs['native-selection'],
-          'scroll-into-view': prefs['scroll-into-view'],
-          'keyword-colors': prefs['keyword-colors']
-        }
-      });
-    });
+    };
+    backward.addEventListener('click', () => navigate('backward'));
+    forward.addEventListener('click', () => navigate('forward'));
+    first.addEventListener('click', () => navigate('first'));
+    last.addEventListener('click', () => navigate('last'));
     document.getElementById('close').addEventListener('click', e => {
       if (e.shiftKey) {
         port.postMessage({
