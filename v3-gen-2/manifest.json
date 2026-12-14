@@ -1,6 +1,6 @@
 {
   "manifest_version": 3,
-  "version": "0.7.0",
+  "version": "0.7.1",
   "name": "Multiple Search and Highlight",
   "description": "Highlight multiple words separated by comma, space or arbitrary separator with persistent history",
   "permissions": [
@@ -50,7 +50,10 @@
   "browser_specific_settings": {
     "gecko": {
       "id": "{f704468d-9a97-4e40-b573-2707a8248e1f}",
-      "strict_min_version": "128.0"
+      "strict_min_version": "148.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
     }
   }
 }
