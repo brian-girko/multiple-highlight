@@ -13,6 +13,10 @@ chrome.storage.onChanged.addListener(prefs => {
   }
 });
 
+// the keyword-colors map of the retired persisted color slots is no
+// longer read or written; drop the stored copy
+chrome.storage.local.remove('keyword-colors');
+
 //
 chrome.commands.onCommand.addListener(async command => {
   if (command === 'ckey_highlight') {
@@ -72,19 +76,9 @@ chrome.commands.onCommand.addListener(async command => {
             'native-selection': prefs['native-selection'],
             'selection-anchor': prefs['selection-anchor'],
             'center-anchor': prefs['center-anchor'],
-            'scroll-into-view': prefs['scroll-into-view'],
-            'keyword-colors': prefs['keyword-colors']
+            'scroll-into-view': prefs['scroll-into-view']
           },
           origin: 'background'
-        });
-        // persist the mutated keyword-colors map the controller
-        // reports back through the stat message
-        port.onMessage.addListener(request => {
-          if (request.method === 'stat' && request.keywordColors) {
-            chrome.storage.local.set({
-              'keyword-colors': request.keywordColors
-            });
-          }
         });
       }
     }

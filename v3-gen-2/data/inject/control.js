@@ -208,90 +208,29 @@
 
     return {keywords, ignored};
   };
-  /* the ten color slots are dealt from the global keyword-colors map
-     instead of the keyword's position in the query: a keyword keeps the
-     slot it was first assigned so its color survives reordering, edits
-     and later sessions. the map is {keyword(lowercase): [letter,
-     lastUsed]}; assignTypes mutates it in place and the senders persist
-     the copy reported back through the stat message. keywords beyond
-     the ten slots (or when every letter is held by the current query)
-     wrap around by position like before and never enter the map */
+  /* colors are dealt by the keyword's position in the query: the first
+     keyword gets mark 1 (type-a), the second mark 2 (type-b), and so on,
+     wrapping around after the ten slots. the assignment depends on the
+     current query alone, no history is consulted, so typing or deleting
+     characters of a query never repaints its matches */
   const LETTERS = 'abcdefghij';
-  const assignTypes = (keywords, map) => {
-    const now = Date.now();
-    const letters = new Map(); // keyword -> assigned letter
-    // letter -> {key, entry} of every valid map entry; a duplicated
-    // letter (corrupt map) is shadowed by the first entry and heals
-    // when its own keyword is searched again
-    const held = new Map();
-    for (const [key, entry] of Object.entries(map)) {
-      if (Array.isArray(entry) && LETTERS.includes(entry[0]) &&
-        held.has(entry[0]) === false) {
-        held.set(entry[0], {key, entry});
-      }
-    }
-    // pass 1: a keyword with a persisted slot keeps it
-    for (const keyword of keywords) {
-      const key = keyword.toLowerCase();
-      const record = held.get((map[key] || [])[0]);
-      if (record && record.key === key) {
-        letters.set(keyword, record.entry[0]);
-        record.entry[1] = now;
-      }
-    }
-    // pass 2: a new keyword takes the lowest free letter, evicting the
-    // least recently used entry that is not part of this query
-    let n = 0;
-    for (const keyword of keywords) {
-      if (letters.has(keyword) === false) {
-        let letter = null;
-        for (const l of LETTERS) {
-          if (held.has(l) === false) {
-            letter = l;
-            break;
-          }
-        }
-        if (letter === null) {
-          let victim = null;
-          for (const [l, record] of held) {
-            if ([...letters.values()].includes(l) === false &&
-              (victim === null || record.entry[1] < victim.record.entry[1])) {
-              victim = {l, record};
-            }
-          }
-          if (victim) {
-            letter = victim.l;
-            delete map[victim.record.key];
-            held.delete(letter);
-          }
-        }
-        if (letter) {
-          const key = keyword.toLowerCase();
-          map[key] = [letter, now];
-          held.set(letter, {key, entry: map[key]});
-          letters.set(keyword, letter);
-        }
-        else {
-          // more than ten keywords: wrap around by position like the
-          // previous order-based dealing; no map entry is written
-          letters.set(keyword, LETTERS[n % 10]);
-        }
-      }
-      n += 1;
-    }
-    return letters;
-  };
-
-  const matrix = (keywords, map) => {
-    const letters = assignTypes(keywords, map);
+  const matrix = keywords => {
     const matrix = new Set();
+    let n = 0;
     for (const keyword of keywords) {
       const {command, value} = extract(keyword);
 
-      matrix.add({command, pk: value, type: letters.get(keyword), keyword});
+      matrix.add({
+        command,
+        pk: value,
+        type: LETTERS[n % 10],
+        keyword
+      });
+
+      n += 1;
     }
 
-    return {matrix, letters};
+    return matrix;
   };
 
   // compose the warning list for the popup; cap the listed keywords so
@@ -1183,11 +1122,10 @@
     // document. keywords with the r command are real regexps matched
     // by the dedicated worker (see the worker-isolated section),
     // everything else is a literal case-insensitive scan
-    const buildMatchers = (keywords, warn = () => {}, map = {}) => {
+    const buildMatchers = (keywords, warn = () => {}) => {
       const warns = [];
       const matchers = [];
-      const {matrix: entries, letters} = matrix(keywords, map);
-      for (const m of entries) {
+      for (const m of matrix(keywords)) {
         // a command without any known letter (r, u, b, h) is likely a
         // typo; keep the lenient literal search but report it
         if (m.command && /[rubh]/.test(m.command) === false) {
@@ -1214,7 +1152,7 @@
           matchers.push(matcher);
         }
       }
-      return {matchers, warns, letters};
+      return {matchers, warns};
     };
 
     /* ordered merge of the per-keyword matchers into a single exec
@@ -1873,12 +1811,8 @@
           warns.push('"' + keyword + '" (too short)');
         }
 
-        // the persisted keyword -> color map; normalized onto the
-        // request so the stash written at the commit carries it
-        const map = request.prefs['keyword-colors'] || {};
-        request.prefs['keyword-colors'] = map;
-        const {matchers, warns: mwarns, letters} = buildMatchers(keywords,
-          warn => warns.push(warn), map);
+        const {matchers, warns: mwarns} = buildMatchers(keywords,
+          warn => warns.push(warn));
         warns.push(...mwarns);
 
         // nothing is searchable while the query had keywords; report as
@@ -1914,13 +1848,11 @@
           request,
           matchers,
           /* normalized query signature: the keywords in query order
-             plus the separator, min-length and the assigned color
-             slots; an identical signature over unchanged content
-             reuses the memoized match lists, a re-slotting of the
-             same keywords repaints instead of hitting the memo */
+             plus the separator and the min-length; an identical
+             signature over unchanged content reuses the memoized
+             match lists */
           sig: request.separator + '\u0000' + [...keywords].join('\u0000') +
-            '\u0000' + request.prefs['min-length'] + '\u0000' +
-            [...keywords].map(keyword => letters.get(keyword)).join('')
+            '\u0000' + request.prefs['min-length']
         };
 
         /* compute every document before touching any registry; an
@@ -2012,9 +1944,7 @@
         }
         postStat({
           warn: joinWarns(warns),
-          warnCount: warns.length,
-          // the mutated map; the sender persists it
-          keywordColors: map
+          warnCount: warns.length
         });
       }
       finally {

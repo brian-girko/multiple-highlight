@@ -97,9 +97,6 @@ chrome.storage.local.get(prefs).then(async ps => {
       text: '',
       count: 0
     };
-    // serialized keyword-colors map of the last persist; a search reply
-    // whose map did not change does not touch storage again
-    let keywordColors = '';
 
     const updateStat = request => {
       stat.total = 'total' in request ? request.total : stat.total;
@@ -132,18 +129,6 @@ chrome.storage.local.get(prefs).then(async ps => {
     });
     port.onMessage.addListener(request => {
       if (request.method === 'stat') {
-        // persist the mutated keyword-colors map the controller
-        // reports back; navigation replies carry none
-        if (request.keywordColors) {
-          const json = JSON.stringify(request.keywordColors);
-          if (json !== keywordColors) {
-            keywordColors = json;
-            prefs['keyword-colors'] = request.keywordColors;
-            chrome.storage.local.set({
-              'keyword-colors': request.keywordColors
-            });
-          }
-        }
         search.dataset.clean = true;
         if ('warn' in request) {
           warns.text = request.warn;
@@ -199,8 +184,7 @@ chrome.storage.local.get(prefs).then(async ps => {
           'native-selection': prefs['native-selection'],
           'selection-anchor': prefs['selection-anchor'],
           'center-anchor': prefs['center-anchor'],
-          'scroll-into-view': prefs['scroll-into-view'],
-          'keyword-colors': prefs['keyword-colors']
+          'scroll-into-view': prefs['scroll-into-view']
         },
         origin: 'popup'
       });
@@ -283,8 +267,7 @@ chrome.storage.local.get(prefs).then(async ps => {
         'native-selection': prefs['native-selection'],
         'selection-anchor': prefs['selection-anchor'],
         'center-anchor': prefs['center-anchor'],
-        'scroll-into-view': prefs['scroll-into-view'],
-        'keyword-colors': prefs['keyword-colors']
+        'scroll-into-view': prefs['scroll-into-view']
       }
     }));
     // one navigate payload for the buttons and the navigation keys
@@ -298,8 +281,7 @@ chrome.storage.local.get(prefs).then(async ps => {
           'min-length': prefs['min-length'],
           'auto-refresh': prefs['auto-refresh'],
           'native-selection': prefs['native-selection'],
-          'scroll-into-view': prefs['scroll-into-view'],
-          'keyword-colors': prefs['keyword-colors']
+          'scroll-into-view': prefs['scroll-into-view']
         }
       });
     };
