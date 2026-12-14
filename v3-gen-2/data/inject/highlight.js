@@ -201,8 +201,11 @@
   const range = (content, {entries, start, end}) => {
     // map a parsed boundary onto its node; returns [node, offset] or null
     const sync = ({node, value, offset, cp, spaces}, position) => {
+      // entry.offset is the parsed index of the node's first non-space
+      // unit, so its node-local twin is the prebuilt leading-whitespace
+      // count, not 0; nodes without a leading run pass spaces === 0
       if (offset === position) {
-        return [node, 0];
+        return [node, spaces];
       }
       // a boundary outside the parsed content cannot be mapped onto the
       // node; positions from the matcher always stay inside the content,

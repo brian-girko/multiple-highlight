@@ -4,7 +4,9 @@ function range(content, {entries, start, end}) {
   {
     const {node, value, offset} = entries[0];
     if (offset === start) {
-      range.setStart(node, 0);
+      // offset is the first none-space character, so skip the node's
+      // leading whitespace run instead of highlighting it
+      range.setStart(node, value.indexOf(value.trimLeft()));
     }
     else {
       const text = content.slice(offset, start);
